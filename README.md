@@ -23,6 +23,33 @@ You can also run the project without installing it:
 python -m video_merger --interval 2 --output merged.mp4 first.mp4 second.mov third.mkv
 ```
 
+Inspect one video without merging it:
+
+```powershell
+video-merger --info first.mp4
+```
+
+`--info VIDEO` reports duration, resolution, frame rate, video and audio
+codecs, file size, and bitrate. A missing audio stream is reported as `None`;
+unavailable frame-rate metadata is reported as `Unknown`. If the container
+does not provide an overall bitrate, the command estimates it from file size
+and duration.
+
+Append bare `--info` to a merge command to print the complete merge plan and
+input metadata without creating the output. This includes effective
+per-video intervals and trims, expected output duration and resolution, audio
+and fade settings, preview mode, and output path:
+
+```powershell
+python -m video_merger `
+  --audio-from-video tests\videos\DCrSsLtKIFW.mp4 `
+  --interval 2 `
+  --file-interval "tests\videos\DCrSsLtKIFW.mp4=7" `
+  --output tests\videos\merged.mp4 `
+  tests\videos\DCrdzShMDGd.mp4 tests\videos\DCrSsLtKIFW.mp4 `
+  --overwrite --info
+```
+
 Intervals are in seconds. Each section is taken from each input in turn, in
 the order the files are listed. If a video ends first, it is skipped for later
 rounds. A final partial section is included. `--interval` defaults to 2
@@ -61,6 +88,19 @@ The output defaults to `merged.mp4`. Existing outputs are not replaced unless
 ```powershell
 video-merger --interval 1.5 --output merged.mp4 --overwrite first.mp4 second.mp4
 ```
+
+Use `--preview` to generate a quick, lower-quality version for checking the
+interleaving sequence before rendering the full output:
+
+```powershell
+python -m video_merger --preview --output merged.mp4 first.mp4 second.mp4
+```
+
+Preview mode writes `merged_preview.mp4` (using the requested output name and
+extension), scales the longest dimension to at most 480 pixels, and uses faster
+encoding. It creates only the preview; rerun the command without `--preview`
+to create the full-resolution output. The same trim, interval, and audio
+options apply to the preview.
 
 Inputs are normalized to the first video's dimensions (preserving aspect ratio
 with padding), 30 fps, H.264 video, and AAC stereo audio. Inputs without audio
@@ -104,7 +144,31 @@ python -m video_merger --interval 2 `
 Use `--audio-mode mix` to mix the looped track with the clip audio. Use
 `--audio-from` when you want to loop a separate audio file (or a video file
 not included among the inputs). Longer tracks are trimmed to the merged video
-duration.
+duration. Both selected audio sources loop to fill the output.
+
+Control the background track independently with `--audio-start`,
+`--audio-volume`, `--audio-fade-in`, `--audio-fade-out`, and `--audio-delay`:
+
+```powershell
+python -m video_merger `
+  --audio-from music.mp3 `
+  --audio-start 10 `
+  --audio-volume 0.7 `
+  --audio-fade-in 2 `
+  --audio-fade-out 3 `
+  --audio-delay 0.5 `
+  --audio-mode mix `
+  --output merged.mp4 first.mp4 second.mp4
+```
+
+Audio times are in seconds. `--audio-start` chooses where playback begins in
+the source; the track then loops until the merged video ends. `--audio-delay`
+inserts silence at the beginning of the merged timeline. The soundtrack fades
+apply to the selected background track, while `--fade-in` and `--fade-out`
+continue to fade the final output audio (and video). `--audio-volume` sets the
+selected track's level; `--volume` remains the master volume applied to the
+final audio mix. All volume multipliers range from 0 to 2. These
+background-track options require `--audio-from` or `--audio-from-video`.
 
 Use `--ffmpeg` or `--ffprobe` to specify executable paths when they are not on
 `PATH`.

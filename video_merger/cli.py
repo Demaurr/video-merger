@@ -2,17 +2,35 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Sequence, TextIO
 
+from video_merger.media import MediaError, VideoInfo, probe_audio, probe_video
 from video_merger.merge import (
     AudioMode,
     MergeError,
     MergeOptions,
     ProgressCallback,
     VideoMerger,
+    build_schedule,
+    _preview_output_path,
 )
+
+
+class _InfoAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Path | None,
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "info_requested", True)
 
 
 def _positive_interval(value: str) -> float:
@@ -45,6 +63,18 @@ def _nonnegative_duration(value: str) -> float:
             "fade duration must be greater than or equal to zero"
         )
     return duration
+
+
+def _nonnegative_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("value must be a number") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise argparse.ArgumentTypeError(
+            "value must be finite and greater than or equal to zero"
+        )
+    return seconds
 
 
 def _file_interval(value: str) -> tuple[Path, float]:
@@ -101,11 +131,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "inputs",
-        nargs="+",
+        nargs="*",
         type=Path,
         metavar="VIDEO",
         help="input video files, in the order they should be interleaved",
     )
+    parser.add_argument(
+        "--info",
+        nargs="?",
+        action=_InfoAction,
+        default=None,
+        type=Path,
+        metavar="VIDEO",
+        help=(
+            "show metadata for VIDEO, or append without a value to display the "
+            "merge plan without merging"
+        ),
+    )
+    parser.set_defaults(info_requested=False)
     parser.add_argument(
         "-i",
         "--interval",
@@ -157,6 +200,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="audio volume multiplier from 0 to 2 (default: 1)",
     )
     parser.add_argument(
+        "--audio-start",
+        type=_nonnegative_seconds,
+        default=None,
+        metavar="SECONDS",
+        help="start the background track at this source offset",
+    )
+    parser.add_argument(
+        "--audio-volume",
+        type=_audio_volume,
+        default=None,
+        metavar="LEVEL",
+        help="background track volume multiplier from 0 to 2 (default: 1)",
+    )
+    parser.add_argument(
+        "--audio-fade-in",
+        type=_nonnegative_duration,
+        default=None,
+        metavar="SECONDS",
+        help="fade the background track in over this many seconds",
+    )
+    parser.add_argument(
+        "--audio-fade-out",
+        type=_nonnegative_duration,
+        default=None,
+        metavar="SECONDS",
+        help="fade the background track out over this many seconds",
+    )
+    parser.add_argument(
+        "--audio-delay",
+        type=_nonnegative_seconds,
+        default=None,
+        metavar="SECONDS",
+        help="delay the background track by this many seconds",
+    )
+    parser.add_argument(
         "--fade-in",
         type=_nonnegative_duration,
         default=0.0,
@@ -188,6 +266,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="replace the output if it already exists",
     )
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="create a lower-resolution preview file instead of the full output",
+    )
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     parser.add_argument("--ffprobe", default="ffprobe", help="ffprobe executable")
     return parser
@@ -200,6 +283,197 @@ def _format_time(seconds: float) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{seconds_part:02d}"
     return f"{minutes:02d}:{seconds_part:02d}"
+
+
+def _format_duration(seconds: float) -> str:
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds_part = divmod(remainder, 60)
+    if hours:
+        return f"{int(hours)}:{int(minutes):02d}:{seconds_part:06.3f}"
+    return f"{int(minutes):02d}:{seconds_part:06.3f}"
+
+
+def _format_video_info(info: VideoInfo) -> str:
+    file_size = (
+        f"{info.file_size_bytes / 1_000_000:.2f} MB "
+        f"({info.file_size_bytes:,} bytes)"
+    )
+    bitrate = (
+        f"{info.bitrate / 1_000_000:.2f} Mbps ({info.bitrate:,} bit/s)"
+        if info.bitrate is not None
+        else "Unknown"
+    )
+    return "\n".join(
+        [
+            f"File: {info.path}",
+            f"Duration: {_format_duration(info.duration)}",
+            f"Resolution: {info.width}x{info.height}",
+            f"FPS: {info.fps:.3f}" if info.fps is not None else "FPS: Unknown",
+            f"Video codec: {info.video_codec}",
+            f"Audio codec: {info.audio_codec or 'None'}",
+            f"File size: {file_size}",
+            f"Bitrate: {bitrate}",
+        ]
+    )
+
+
+def _merge_options(
+    args: argparse.Namespace,
+    file_intervals: dict[Path, float],
+    file_trims: dict[Path, tuple[float, float]],
+) -> MergeOptions:
+    return MergeOptions(
+        default_interval=args.interval,
+        file_intervals=file_intervals,
+        file_trims=file_trims,
+        audio_track=args.audio_track,
+        audio_from_video=args.audio_from_video,
+        audio_mode=AudioMode(args.audio_mode),
+        audio_volume=args.volume,
+        background_audio_volume=(
+            args.audio_volume if args.audio_volume is not None else 1.0
+        ),
+        audio_start=args.audio_start or 0.0,
+        audio_fade_in=(
+            args.audio_fade_in if args.audio_fade_in is not None else 0.0
+        ),
+        audio_fade_out=(
+            args.audio_fade_out if args.audio_fade_out is not None else 0.0
+        ),
+        audio_delay=args.audio_delay or 0.0,
+        preview=args.preview,
+        no_audio=args.no_audio,
+        fade_in=args.fade_in,
+        fade_out=args.fade_out,
+        overwrite=args.overwrite,
+        ffmpeg=args.ffmpeg,
+        ffprobe=args.ffprobe,
+    )
+
+
+def _format_merge_info(
+    args: argparse.Namespace,
+    options: MergeOptions,
+    file_intervals: dict[Path, float],
+    file_trims: dict[Path, tuple[float, float]],
+) -> str:
+    inputs = [Path(path).expanduser().resolve() for path in args.inputs]
+    if len(inputs) < 2:
+        raise MergeError("Provide at least two input videos to inspect a merge.")
+
+    input_paths = set(inputs)
+    unmatched_intervals = set(file_intervals) - input_paths
+    if unmatched_intervals:
+        unmatched = ", ".join(str(path) for path in sorted(unmatched_intervals))
+        raise MergeError(f"Interval specified for input not provided: {unmatched}.")
+    unmatched_trims = set(file_trims) - input_paths
+    if unmatched_trims:
+        unmatched = ", ".join(str(path) for path in sorted(unmatched_trims))
+        raise MergeError(f"Trim specified for input not provided: {unmatched}.")
+
+    try:
+        videos = [probe_video(path, options.ffprobe) for path in inputs]
+    except MediaError as exc:
+        raise MergeError(str(exc)) from exc
+
+    intervals = [
+        options.file_intervals.get(path, options.default_interval) for path in inputs
+    ]
+    trims = [options.file_trims.get(path) for path in inputs]
+    segments = build_schedule(videos, intervals, trims)
+    total_duration = sum(segment.duration for segment in segments)
+
+    audio_source = options.audio_track or options.audio_from_video
+    if audio_source is not None:
+        if not audio_source.is_file():
+            raise MergeError(
+                f"Audio track does not exist or is not a file: '{audio_source}'."
+            )
+        if (
+            options.audio_from_video is not None
+            and options.audio_from_video not in input_paths
+        ):
+            raise MergeError(
+                "Audio source video must also be listed as an input: "
+                f"'{options.audio_from_video}'."
+            )
+        try:
+            probe_audio(audio_source, options.ffprobe)
+        except MediaError as exc:
+            raise MergeError(str(exc)) from exc
+
+    output = Path(args.output).expanduser().resolve()
+    if options.preview:
+        output = _preview_output_path(output)
+    if any(
+        os.path.normcase(str(path)) == os.path.normcase(str(output))
+        for path in inputs
+    ):
+        raise MergeError("The output path must be different from every input path.")
+    if not output.suffix:
+        raise MergeError("The output path must include a file extension.")
+    if not output.parent.is_dir():
+        raise MergeError(f"Output directory does not exist: '{output.parent}'.")
+    if output.exists() and not options.overwrite:
+        raise MergeError(
+            f"Output already exists: '{output}'. Use --overwrite to replace it."
+        )
+    if shutil.which(options.ffmpeg) is None:
+        raise MergeError(f"FFmpeg executable not found: '{options.ffmpeg}'.")
+
+    lines = ["Merge plan (no output will be created):"]
+    for index, (info, interval, trim) in enumerate(
+        zip(videos, intervals, trims),
+        start=1,
+    ):
+        lines.extend(
+            [
+                "",
+                f"Input {index}:",
+                _format_video_info(info),
+                f"Section interval: {interval:g} seconds",
+                (
+                    f"Included range: {trim[0]:g} to {trim[1]:g} seconds"
+                    if trim is not None
+                    else f"Included range: full video (0 to {info.duration:g} seconds)"
+                ),
+            ]
+        )
+    first_video = videos[0]
+    output_width, output_height = first_video.width, first_video.height
+    if options.preview:
+        scale = min(1.0, 480 / max(output_width, output_height))
+        output_width = max(
+            2,
+            int(output_width * scale) - int(output_width * scale) % 2,
+        )
+        output_height = max(
+            2,
+            int(output_height * scale) - int(output_height * scale) % 2,
+        )
+    lines.extend(
+        [
+            "",
+            "Merge settings:",
+            f"Sections: {len(segments)}",
+            f"Expected duration: {_format_duration(total_duration)}",
+            f"Output resolution: {output_width}x{output_height}",
+            f"Audio: {'disabled' if options.no_audio else options.audio_mode.value}",
+            f"Audio source: {audio_source if audio_source else 'input clip audio'}",
+            f"Background audio start: {options.audio_start:g} seconds",
+            f"Background audio volume: {options.background_audio_volume:g}",
+            f"Background audio delay: {options.audio_delay:g} seconds",
+            f"Background audio fade-in: {options.audio_fade_in:g} seconds",
+            f"Background audio fade-out: {options.audio_fade_out:g} seconds",
+            f"Master audio volume: {options.audio_volume:g}",
+            f"Final fade-in: {options.fade_in:g} seconds",
+            f"Final fade-out: {options.fade_out:g} seconds",
+            f"Render mode: {'preview' if options.preview else 'full'}",
+            f"Output file: {output}",
+            f"Overwrite existing output: {'yes' if options.overwrite else 'no'}",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def _progress_reporter(stream: TextIO = sys.stderr) -> ProgressCallback:
@@ -222,8 +496,30 @@ def _progress_reporter(stream: TextIO = sys.stderr) -> ProgressCallback:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.info_requested and args.info is not None:
+        if args.inputs:
+            parser.error("--info cannot be combined with merge input arguments")
+        try:
+            print(_format_video_info(probe_video(args.info.expanduser(), args.ffprobe)))
+        except MediaError as exc:
+            print(f"{parser.prog}: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if len(args.inputs) < 2:
         parser.error("provide at least two input videos")
+    if any(
+        value is not None
+        for value in (
+            args.audio_start,
+            args.audio_volume,
+            args.audio_fade_in,
+            args.audio_fade_out,
+            args.audio_delay,
+        )
+    ) and args.audio_track is None and args.audio_from_video is None:
+        parser.error(
+            "background audio options require --audio-from or --audio-from-video"
+        )
     file_intervals: dict[Path, float] = {}
     for path, interval in args.file_interval:
         resolved_path = path.expanduser().resolve()
@@ -237,28 +533,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(f"trim specified more than once for '{path}'")
         file_trims[resolved_path] = trim
     try:
+        options = _merge_options(args, file_intervals, file_trims)
+        if args.info_requested:
+            print(_format_merge_info(args, options, file_intervals, file_trims))
+            return 0
         print(
             f"Preparing to merge {len(args.inputs)} videos...",
             file=sys.stderr,
             flush=True,
         )
-        VideoMerger(
-            MergeOptions(
-                default_interval=args.interval,
-                file_intervals=file_intervals,
-                file_trims=file_trims,
-                audio_track=args.audio_track,
-                audio_from_video=args.audio_from_video,
-                audio_mode=AudioMode(args.audio_mode),
-                audio_volume=args.volume,
-                no_audio=args.no_audio,
-                fade_in=args.fade_in,
-                fade_out=args.fade_out,
-                overwrite=args.overwrite,
-                ffmpeg=args.ffmpeg,
-                ffprobe=args.ffprobe,
-            )
-        ).merge(
+        VideoMerger(options).merge(
             args.inputs,
             args.output,
             progress_callback=_progress_reporter(),
@@ -267,5 +551,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(file=sys.stderr)
         print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 1
-    print(f"Created {args.output}")
+    output = _preview_output_path(args.output) if args.preview else args.output
+    print(f"Created {output}")
     return 0

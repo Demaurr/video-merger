@@ -4,6 +4,7 @@ import json
 import math
 import subprocess
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,11 @@ class VideoInfo:
     width: int
     height: int
     has_audio: bool
+    fps: float | None = None
+    video_codec: str = "unknown"
+    audio_codec: str | None = None
+    file_size_bytes: int = 0
+    bitrate: int | None = None
 
 
 def _positive_number(value: Any) -> float | None:
@@ -29,13 +35,32 @@ def _positive_number(value: Any) -> float | None:
     return number if math.isfinite(number) and number > 0 else None
 
 
+def _frame_rate(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        rate = float(Fraction(value))
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return None
+    return rate if math.isfinite(rate) and rate > 0 else None
+
+
+def _positive_integer(value: Any) -> int | None:
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number > 0 else None
+
+
 def probe_video(path: Path, ffprobe: str = "ffprobe") -> VideoInfo:
     command = [
         ffprobe,
         "-v",
         "error",
         "-show_entries",
-        "format=duration:stream=codec_type,width,height,duration",
+        "format=duration,bit_rate:stream=codec_type,codec_name,width,height,"
+        "duration,avg_frame_rate,r_frame_rate",
         "-of",
         "json",
         str(path),
@@ -86,6 +111,24 @@ def probe_video(path: Path, ffprobe: str = "ffprobe") -> VideoInfo:
     if width <= 0 or height <= 0:
         raise MediaError(f"'{path}' has invalid video dimensions ({width}x{height}).")
 
+    audio_stream = next(
+        (stream for stream in streams if stream.get("codec_type") == "audio"),
+        None,
+    )
+    fps = _frame_rate(video_stream.get("avg_frame_rate")) or _frame_rate(
+        video_stream.get("r_frame_rate")
+    )
+    try:
+        file_size_bytes = path.stat().st_size
+    except OSError as exc:
+        raise MediaError(f"Could not read file size for '{path}': {exc}") from exc
+    format_bitrate = (
+        _positive_integer(format_data.get("bit_rate"))
+        if isinstance(format_data, dict)
+        else None
+    )
+    bitrate = format_bitrate or round(file_size_bytes * 8 / duration)
+
     return VideoInfo(
         path=path,
         duration=duration,
@@ -94,6 +137,15 @@ def probe_video(path: Path, ffprobe: str = "ffprobe") -> VideoInfo:
         has_audio=any(
             stream.get("codec_type") == "audio" for stream in streams
         ),
+        fps=fps,
+        video_codec=str(video_stream.get("codec_name") or "unknown"),
+        audio_codec=(
+            str(audio_stream.get("codec_name") or "unknown")
+            if audio_stream is not None
+            else None
+        ),
+        file_size_bytes=file_size_bytes,
+        bitrate=bitrate,
     )
 
 
