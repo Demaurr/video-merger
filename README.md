@@ -38,7 +38,7 @@ and duration.
 Append bare `--info` to a merge command to print the complete merge plan and
 input metadata without creating the output. This includes effective
 per-video intervals and trims, expected output duration and resolution, audio
-and fade settings, preview mode, and output path:
+and fade settings, playback speeds, preview mode, and output path:
 
 ```powershell
 python -m video_merger `
@@ -67,14 +67,36 @@ In this example, `third.mkv` uses the default 2-second interval. File names
 with spaces or `=` characters can be provided in quotes; the interval is
 separated from the file name by the final `=`.
 
-Use repeatable `--trim "VIDEO=START:END"` options to include only a portion of
-an input video. Times are in seconds, measured from the beginning of that
-video; the end must be later than the start and no later than the video end.
-Any input without a trim uses its full duration:
+Use `--speed RATE` to change the playback speed of all input videos; it defaults
+to `1` (normal speed). Override individual files with repeatable
+`--file-speed VIDEO=RATE` options:
+
+```powershell
+python -m video_merger --speed 1.5 `
+  --file-speed "first.mp4=2" `
+  --file-speed "second.mov=0.75" `
+  --output merged.mp4 first.mp4 second.mov third.mkv
+```
+
+Rates must be finite and greater than zero. A rate above `1` speeds up playback;
+a rate below `1` slows it down. Intervals and trim ranges remain measured in
+the original input's seconds, while the merged output duration reflects each
+file's speed. The audio in each video section is adjusted to stay synchronized
+with its video. A separately selected looped background audio track keeps its
+own timing and is not changed by input video speeds.
+
+Use repeatable `--trim "VIDEO=START:END"` options to include one or more
+portions of an input video. Times are in seconds, measured from the beginning
+of that video; the end must be later than the start and no later than the video
+end. Repeat `--trim` for the same file to select multiple ranges. Those ranges
+form one interleave participant and are used in the order specified; each range
+is split into sections independently. Any input without a trim uses its full
+duration:
 
 ```powershell
 python -m video_merger `
   --trim "first.mp4=10:40" `
+  --trim "first.mp4=50:60" `
   --trim "second.mp4=5:25" `
   --output merged.mp4 first.mp4 second.mp4
 ```

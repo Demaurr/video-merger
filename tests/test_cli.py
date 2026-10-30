@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from video_merger.cli import (
     _file_interval,
+    _file_speed,
     _file_trim,
     _nonnegative_seconds,
     build_parser,
@@ -25,6 +26,8 @@ class CliIntervalTests(unittest.TestCase):
 
         self.assertEqual(args.interval, 2.0)
         self.assertEqual(args.file_interval, [])
+        self.assertEqual(args.speed, 1.0)
+        self.assertEqual(args.file_speed, [])
         self.assertEqual(args.trim, [])
         self.assertIsNone(args.audio_track)
         self.assertIsNone(args.audio_from_video)
@@ -116,8 +119,14 @@ class CliIntervalTests(unittest.TestCase):
                 "2",
                 "--file-interval",
                 f"{second}=7",
+                "--speed",
+                "1.5",
+                "--file-speed",
+                f"{first}=2",
                 "--trim",
                 f"{first}=1:8",
+                "--trim",
+                f"{first}=8:9",
                 "--output",
                 str(output_path),
                 str(first),
@@ -140,7 +149,12 @@ class CliIntervalTests(unittest.TestCase):
             self.assertIn(f"Input 1:\nFile: {first}", report)
             self.assertIn(f"Input 2:\nFile: {second}", report)
             self.assertIn("Section interval: 7 seconds", report)
-            self.assertIn("Included range: 1 to 8 seconds", report)
+            self.assertIn("Playback speed: 2x", report)
+            self.assertIn("Playback speed: 1.5x", report)
+            self.assertIn(
+                "Included ranges: 1 to 8 seconds; 8 to 9 seconds",
+                report,
+            )
             self.assertIn("Expected duration:", report)
             self.assertIn("Audio: replace", report)
             self.assertIn(f"Audio source: {second}", report)
@@ -314,6 +328,38 @@ class CliIntervalTests(unittest.TestCase):
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "greater than zero"):
             _file_interval("clip.mp4=0")
 
+    def test_file_speed_splits_on_the_final_equals_sign(self) -> None:
+        path, speed = _file_speed("clips=final.mp4=1.5")
+
+        self.assertEqual(path, Path("clips=final.mp4"))
+        self.assertEqual(speed, 1.5)
+
+    def test_speed_defaults_to_one_and_accepts_per_file_overrides(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--speed",
+                "1.25",
+                "--file-speed",
+                "first.mp4=0.5",
+                "first.mp4",
+                "second.mp4",
+            ]
+        )
+
+        self.assertEqual(args.speed, 1.25)
+        self.assertEqual(args.file_speed, [(Path("first.mp4"), 0.5)])
+
+    def test_speed_must_be_finite_and_greater_than_zero(self) -> None:
+        parser = build_parser()
+        for value in ("0", "-1", "nan", "inf"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                parser.parse_args(["--speed", value, "first.mp4", "second.mp4"])
+        for value in ("clip.mp4=0", "clip.mp4=-1", "clip.mp4=nan"):
+            with self.subTest(value=value), self.assertRaises(
+                argparse.ArgumentTypeError
+            ):
+                _file_speed(value)
+
     def test_trim_parses_start_and_end_after_final_equals_sign(self) -> None:
         path, trim = _file_trim("clips=final.mp4=10:40.5")
 
@@ -337,6 +383,26 @@ class CliIntervalTests(unittest.TestCase):
             [
                 (Path("first.mp4"), (10.0, 40.0)),
                 (Path("second.mp4"), (5.0, 25.0)),
+            ],
+        )
+
+    def test_trim_option_accepts_multiple_ranges_for_one_input(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--trim",
+                "first.mp4=0:5",
+                "--trim",
+                "first.mp4=10:15",
+                "first.mp4",
+                "second.mp4",
+            ]
+        )
+
+        self.assertEqual(
+            args.trim,
+            [
+                (Path("first.mp4"), (0.0, 5.0)),
+                (Path("first.mp4"), (10.0, 15.0)),
             ],
         )
 
