@@ -43,6 +43,16 @@ def _positive_interval(value: str) -> float:
     return interval
 
 
+def _positive_speed(value: str) -> float:
+    try:
+        speed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("speed must be a number") from exc
+    if not math.isfinite(speed) or speed <= 0:
+        raise argparse.ArgumentTypeError("speed must be finite and greater than zero")
+    return speed
+
+
 def _audio_volume(value: str) -> float:
     try:
         volume = float(value)
@@ -90,6 +100,21 @@ def _file_interval(value: str) -> tuple[Path, float]:
             f"invalid interval for '{path_text}': {exc}"
         ) from exc
     return Path(path_text), interval
+
+
+def _file_speed(value: str) -> tuple[Path, float]:
+    path_text, separator, speed_text = value.rpartition("=")
+    if not separator or not path_text or not speed_text:
+        raise argparse.ArgumentTypeError(
+            "use the format VIDEO=RATE, for example clip.mp4=1.5"
+        )
+    try:
+        speed = _positive_speed(speed_text)
+    except argparse.ArgumentTypeError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid speed for '{path_text}': {exc}"
+        ) from exc
+    return Path(path_text), speed
 
 
 def _file_trim(value: str) -> tuple[Path, tuple[float, float]]:
@@ -163,6 +188,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="VIDEO=SECONDS",
         help="override the section duration for an input file (repeatable)",
+    )
+    parser.add_argument(
+        "--speed",
+        type=_positive_speed,
+        default=1.0,
+        metavar="RATE",
+        help="playback speed for all inputs unless overridden (default: 1x)",
+    )
+    parser.add_argument(
+        "--file-speed",
+        action="append",
+        type=_file_speed,
+        default=[],
+        metavar="VIDEO=RATE",
+        help="override playback speed for an input file (repeatable)",
     )
     parser.add_argument(
         "--trim",
@@ -320,12 +360,15 @@ def _format_video_info(info: VideoInfo) -> str:
 def _merge_options(
     args: argparse.Namespace,
     file_intervals: dict[Path, float],
-    file_trims: dict[Path, tuple[float, float]],
+    file_trims: dict[Path, list[tuple[float, float]]],
+    file_speeds: dict[Path, float],
 ) -> MergeOptions:
     return MergeOptions(
         default_interval=args.interval,
         file_intervals=file_intervals,
         file_trims=file_trims,
+        default_speed=args.speed,
+        file_speeds=file_speeds,
         audio_track=args.audio_track,
         audio_from_video=args.audio_from_video,
         audio_mode=AudioMode(args.audio_mode),
@@ -355,7 +398,8 @@ def _format_merge_info(
     args: argparse.Namespace,
     options: MergeOptions,
     file_intervals: dict[Path, float],
-    file_trims: dict[Path, tuple[float, float]],
+    file_trims: dict[Path, list[tuple[float, float]]],
+    file_speeds: dict[Path, float],
 ) -> str:
     inputs = [Path(path).expanduser().resolve() for path in args.inputs]
     if len(inputs) < 2:
@@ -370,6 +414,10 @@ def _format_merge_info(
     if unmatched_trims:
         unmatched = ", ".join(str(path) for path in sorted(unmatched_trims))
         raise MergeError(f"Trim specified for input not provided: {unmatched}.")
+    unmatched_speeds = set(file_speeds) - input_paths
+    if unmatched_speeds:
+        unmatched = ", ".join(str(path) for path in sorted(unmatched_speeds))
+        raise MergeError(f"Speed specified for input not provided: {unmatched}.")
 
     try:
         videos = [probe_video(path, options.ffprobe) for path in inputs]
@@ -380,8 +428,11 @@ def _format_merge_info(
         options.file_intervals.get(path, options.default_interval) for path in inputs
     ]
     trims = [options.file_trims.get(path) for path in inputs]
-    segments = build_schedule(videos, intervals, trims)
-    total_duration = sum(segment.duration for segment in segments)
+    speeds = [
+        options.file_speeds.get(path, options.default_speed) for path in inputs
+    ]
+    segments = build_schedule(videos, intervals, trims, speeds)
+    total_duration = sum(segment.output_duration for segment in segments)
 
     audio_source = options.audio_track or options.audio_from_video
     if audio_source is not None:
@@ -422,8 +473,8 @@ def _format_merge_info(
         raise MergeError(f"FFmpeg executable not found: '{options.ffmpeg}'.")
 
     lines = ["Merge plan (no output will be created):"]
-    for index, (info, interval, trim) in enumerate(
-        zip(videos, intervals, trims),
+    for index, (info, interval, trim, speed) in enumerate(
+        zip(videos, intervals, trims, speeds),
         start=1,
     ):
         lines.extend(
@@ -432,8 +483,17 @@ def _format_merge_info(
                 f"Input {index}:",
                 _format_video_info(info),
                 f"Section interval: {interval:g} seconds",
+                f"Playback speed: {speed:g}x",
                 (
-                    f"Included range: {trim[0]:g} to {trim[1]:g} seconds"
+                    (
+                        f"Included range: {trim[0][0]:g} to {trim[0][1]:g} seconds"
+                        if len(trim) == 1
+                        else "Included ranges: "
+                        + "; ".join(
+                            f"{start:g} to {end:g} seconds"
+                            for start, end in trim
+                        )
+                    )
                     if trim is not None
                     else f"Included range: full video (0 to {info.duration:g} seconds)"
                 ),
@@ -526,16 +586,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         if resolved_path in file_intervals:
             parser.error(f"interval specified more than once for '{path}'")
         file_intervals[resolved_path] = interval
-    file_trims: dict[Path, tuple[float, float]] = {}
+    file_trims: dict[Path, list[tuple[float, float]]] = {}
     for path, trim in args.trim:
         resolved_path = path.expanduser().resolve()
-        if resolved_path in file_trims:
-            parser.error(f"trim specified more than once for '{path}'")
-        file_trims[resolved_path] = trim
+        file_trims.setdefault(resolved_path, []).append(trim)
     try:
-        options = _merge_options(args, file_intervals, file_trims)
+        file_speeds: dict[Path, float] = {}
+        for path, speed in args.file_speed:
+            resolved_path = path.expanduser().resolve()
+            if resolved_path in file_speeds:
+                parser.error(f"speed specified more than once for '{path}'")
+            file_speeds[resolved_path] = speed
+        options = _merge_options(args, file_intervals, file_trims, file_speeds)
         if args.info_requested:
-            print(_format_merge_info(args, options, file_intervals, file_trims))
+            print(
+                _format_merge_info(
+                    args,
+                    options,
+                    file_intervals,
+                    file_trims,
+                    file_speeds,
+                )
+            )
             return 0
         print(
             f"Preparing to merge {len(args.inputs)} videos...",

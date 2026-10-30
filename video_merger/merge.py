@@ -17,6 +17,7 @@ from video_merger.media import MediaError, VideoInfo, probe_audio, probe_video
 
 MAX_SEGMENTS = 10_000
 ProgressCallback = Callable[[float, float, str], None]
+TrimRange = tuple[float, float]
 
 
 class AudioMode(str, Enum):
@@ -33,6 +34,14 @@ class Segment:
     source_index: int
     start: float
     duration: float
+    speed: float = 1.0
+
+    def __post_init__(self) -> None:
+        _validate_speed(self.speed, "Segment speed")
+
+    @property
+    def output_duration(self) -> float:
+        return self.duration / self.speed
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,16 +58,22 @@ class MergeOptions:
     overwrite: bool = False
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
-    file_trims: Mapping[Path, tuple[float, float]] = field(default_factory=dict)
+    file_trims: Mapping[
+        Path,
+        TrimRange | Sequence[TrimRange],
+    ] = field(default_factory=dict)
     background_audio_volume: float = 1.0
     audio_start: float = 0.0
     audio_fade_in: float = 0.0
     audio_fade_out: float = 0.0
     audio_delay: float = 0.0
     preview: bool = False
+    default_speed: float = 1.0
+    file_speeds: Mapping[Path, float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         _validate_interval(self.default_interval, "The default interval")
+        _validate_speed(self.default_speed, "The default speed")
         normalized: dict[Path, float] = {}
         for path, interval in self.file_intervals.items():
             resolved_path = Path(path).expanduser().resolve()
@@ -69,18 +84,23 @@ class MergeOptions:
                 )
             normalized[resolved_path] = interval
         object.__setattr__(self, "file_intervals", MappingProxyType(normalized))
-        normalized_trims: dict[Path, tuple[float, float]] = {}
-        for path, trim in self.file_trims.items():
+        normalized_speeds: dict[Path, float] = {}
+        for path, speed in self.file_speeds.items():
             resolved_path = Path(path).expanduser().resolve()
-            if not isinstance(trim, (tuple, list)) or len(trim) != 2:
+            _validate_speed(speed, f"The speed for '{path}'")
+            if resolved_path in normalized_speeds:
                 raise MergeError(
-                    f"The trim for '{path}' must contain a start and end time."
+                    f"A speed was specified more than once for '{path}'."
                 )
-            start, end = trim
-            _validate_trim(start, end, f"The trim for '{path}'")
+            normalized_speeds[resolved_path] = speed
+        object.__setattr__(self, "file_speeds", MappingProxyType(normalized_speeds))
+        normalized_trims: dict[Path, tuple[TrimRange, ...]] = {}
+        for path, selection in self.file_trims.items():
+            resolved_path = Path(path).expanduser().resolve()
+            ranges = _normalize_trim_ranges(selection, f"The trim for '{path}'")
             if resolved_path in normalized_trims:
                 raise MergeError(f"A trim was specified more than once for '{path}'.")
-            normalized_trims[resolved_path] = (start, end)
+            normalized_trims[resolved_path] = tuple(ranges)
         object.__setattr__(self, "file_trims", MappingProxyType(normalized_trims))
         if self.audio_track is not None and self.audio_from_video is not None:
             raise MergeError(
@@ -154,6 +174,17 @@ def _validate_interval(interval: float, description: str) -> None:
         raise MergeError(f"{description} must be a finite number greater than zero.")
 
 
+def _validate_speed(speed: float, description: str) -> None:
+    if not isinstance(speed, (int, float)) or isinstance(speed, bool):
+        raise MergeError(f"{description} must be a finite number greater than zero.")
+    try:
+        valid = math.isfinite(speed) and speed > 0
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise MergeError(f"{description} must be a finite number greater than zero.")
+
+
 def _validate_fade(duration: float, description: str) -> None:
     if not isinstance(duration, (int, float)) or isinstance(duration, bool):
         raise MergeError(
@@ -207,10 +238,41 @@ def _validate_trim(start: float, end: float, description: str) -> None:
         )
 
 
+def _normalize_trim_ranges(
+    selection: TrimRange | Sequence[TrimRange],
+    description: str,
+) -> list[TrimRange]:
+    if not isinstance(selection, (tuple, list)):
+        raise MergeError(
+            f"{description} must contain one or more start and end time ranges."
+        )
+    if len(selection) == 2 and all(
+        isinstance(value, (int, float)) and not isinstance(value, bool)
+        for value in selection
+    ):
+        ranges = [selection]
+    else:
+        ranges = list(selection)
+    if not ranges:
+        raise MergeError(f"{description} must contain at least one time range.")
+
+    normalized: list[TrimRange] = []
+    for trim in ranges:
+        if not isinstance(trim, (tuple, list)) or len(trim) != 2:
+            raise MergeError(
+                f"{description} must contain start and end times for each range."
+            )
+        start, end = trim
+        _validate_trim(start, end, description)
+        normalized.append((start, end))
+    return normalized
+
+
 def build_schedule(
     videos: Sequence[VideoInfo],
     intervals: float | Sequence[float],
-    trims: Sequence[tuple[float, float] | None] | None = None,
+    trims: Sequence[TrimRange | Sequence[TrimRange] | None] | None = None,
+    speeds: float | Sequence[float] = 1.0,
 ) -> list[Segment]:
     if len(videos) < 2:
         raise MergeError("Provide at least two input videos.")
@@ -223,9 +285,18 @@ def build_schedule(
     for interval in per_video_intervals:
         _validate_interval(interval, "Each interval")
 
+    if isinstance(speeds, (int, float)):
+        per_video_speeds = [speeds] * len(videos)
+    else:
+        per_video_speeds = list(speeds)
+        if len(per_video_speeds) != len(videos):
+            raise MergeError("Provide one speed for each input video.")
+    for speed in per_video_speeds:
+        _validate_speed(speed, "Each speed")
+
     if trims is None:
-        per_video_trims: list[tuple[float, float]] = [
-            (0.0, video.duration) for video in videos
+        per_video_trims: list[list[TrimRange]] = [
+            [(0.0, video.duration)] for video in videos
         ]
     else:
         if len(trims) != len(videos):
@@ -233,58 +304,97 @@ def build_schedule(
         per_video_trims = []
         for video, trim in zip(videos, trims):
             if trim is None:
-                per_video_trims.append((0.0, video.duration))
+                per_video_trims.append([(0.0, video.duration)])
                 continue
-            if not isinstance(trim, (tuple, list)) or len(trim) != 2:
-                raise MergeError("Each trim range must contain a start and end time.")
-            start, end = trim
-            _validate_trim(start, end, "Each trim range")
-            if end > video.duration:
-                raise MergeError(
-                    f"Trim end time {end} exceeds the duration of '{video.path}' "
-                    f"({video.duration} seconds)."
-                )
-            per_video_trims.append((start, end))
+            ranges = _normalize_trim_ranges(trim, "Each trim selection")
+            for start, end in ranges:
+                if end > video.duration:
+                    raise MergeError(
+                        f"Trim end time {end} exceeds the duration of '{video.path}' "
+                        f"({video.duration} seconds)."
+                    )
+            per_video_trims.append(ranges)
 
     try:
-        segment_counts = [
-            math.ceil((end - start) / interval)
-            for (start, end), interval in zip(per_video_trims, per_video_intervals)
+        per_video_segment_counts = [
+            [
+                math.ceil((end - start) / interval)
+                for start, end in ranges
+            ]
+            for ranges, interval in zip(per_video_trims, per_video_intervals)
         ]
     except OverflowError as exc:
         raise MergeError(
             f"The interval creates too many sections (maximum {MAX_SEGMENTS}); "
             "increase the interval."
         ) from exc
-    segment_count = sum(segment_counts)
+    segment_count = sum(sum(counts) for counts in per_video_segment_counts)
     if segment_count > MAX_SEGMENTS:
         raise MergeError(
             f"The interval creates too many sections (maximum {MAX_SEGMENTS}); "
             "increase the interval."
         )
 
-    segments: list[Segment] = []
-    round_count = max(segment_counts)
-    for round_index in range(round_count):
-        for source_index, ((trim_start, trim_end), interval, count) in enumerate(
-            zip(per_video_trims, per_video_intervals, segment_counts)
-        ):
-            if round_index >= count:
-                continue
-            start = trim_start + round_index * interval
-            if start < trim_end:
-                segments.append(
-                    Segment(
-                        source_index=source_index,
-                        start=start,
-                        duration=min(interval, trim_end - start),
-                    )
+    per_video_segments: list[list[tuple[float, float]]] = []
+    for ranges, interval, counts in zip(
+        per_video_trims,
+        per_video_intervals,
+        per_video_segment_counts,
+    ):
+        sections: list[tuple[float, float]] = []
+        for (start, end), count in zip(ranges, counts):
+            for index in range(count):
+                section_start = start + index * interval
+                sections.append(
+                    (section_start, min(interval, end - section_start))
                 )
+        per_video_segments.append(sections)
+
+    segments: list[Segment] = []
+    round_count = max(len(sections) for sections in per_video_segments)
+    for round_index in range(round_count):
+        for source_index, (sections, speed) in enumerate(
+            zip(per_video_segments, per_video_speeds)
+        ):
+            if round_index < len(sections):
+                start, duration = sections[round_index]
+                segments.append(
+                    Segment(source_index, start, duration, speed=speed)
+                )
+    try:
+        segment_output_durations = [
+            segment.output_duration for segment in segments
+        ]
+    except OverflowError as exc:
+        raise MergeError(
+            "The selected speeds produce an invalid output duration."
+        ) from exc
+    if any(
+        not math.isfinite(duration) or duration <= 0
+        for duration in segment_output_durations
+    ):
+        raise MergeError("The selected speeds produce an invalid output duration.")
+    if not math.isfinite(sum(segment_output_durations)):
+        raise MergeError("The selected speeds produce an invalid output duration.")
     return segments
 
 
 def _timestamp(value: float) -> str:
     return f"{value:.9f}"
+
+
+def _atempo_filters(speed: float) -> str:
+    factors: list[float] = []
+    remaining = speed
+    while remaining < 0.5:
+        factors.append(0.5)
+        remaining *= 2
+    while remaining > 2:
+        factors.append(2)
+        remaining /= 2
+    if remaining != 1:
+        factors.append(remaining)
+    return ",".join(f"atempo={factor:.12g}" for factor in factors)
 
 
 def _filter_graph(
@@ -317,7 +427,7 @@ def _filter_graph(
         filters.append(
             f"[{segment.source_index}:v:0]"
             f"trim=start={start}:duration={duration},"
-            "setpts=PTS-STARTPTS,"
+            f"setpts=(PTS-STARTPTS)/{segment.speed:.12g},"
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
             "setsar=1,fps=30,format=yuv420p"
@@ -326,19 +436,31 @@ def _filter_graph(
         if not include_audio:
             pass
         elif source.has_audio:
+            audio_filters = [
+                f"atrim=start={start}:duration={duration}",
+                "asetpts=PTS-STARTPTS",
+                "aresample=48000",
+                "aformat=sample_fmts=fltp:channel_layouts=stereo",
+            ]
+            atempo_filters = _atempo_filters(segment.speed)
+            if atempo_filters:
+                audio_filters.append(atempo_filters)
+            audio_filters.extend(
+                [
+                    "apad",
+                    f"atrim=duration={_timestamp(segment.output_duration)}",
+                    "asetpts=PTS-STARTPTS",
+                ]
+            )
             filters.append(
-                f"[{segment.source_index}:a:0]"
-                f"atrim=start={start}:duration={duration},"
-                "asetpts=PTS-STARTPTS,"
-                "aresample=48000,"
-                "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"apad,atrim=duration={duration},asetpts=PTS-STARTPTS"
+                f"[{segment.source_index}:a:0]{','.join(audio_filters)}"
                 f"[{audio_label}]"
             )
         else:
             filters.append(
                 "anullsrc=r=48000:cl=stereo,"
-                f"atrim=duration={duration},asetpts=PTS-STARTPTS"
+                f"atrim=duration={_timestamp(segment.output_duration)},"
+                "asetpts=PTS-STARTPTS"
                 f"[{audio_label}]"
             )
         concat_inputs.append(f"[{video_label}]")
@@ -517,12 +639,20 @@ class VideoMerger:
         if unmatched_trims:
             unmatched = ", ".join(str(path) for path in sorted(unmatched_trims))
             raise MergeError(f"Trim specified for input not provided: {unmatched}.")
+        unmatched_speeds = set(self.options.file_speeds) - input_paths
+        if unmatched_speeds:
+            unmatched = ", ".join(str(path) for path in sorted(unmatched_speeds))
+            raise MergeError(f"Speed specified for input not provided: {unmatched}.")
         per_video_intervals = [
             self.options.file_intervals.get(path, self.options.default_interval)
             for path in resolved_inputs
         ]
         per_video_trims = [
             self.options.file_trims.get(path) for path in resolved_inputs
+        ]
+        per_video_speeds = [
+            self.options.file_speeds.get(path, self.options.default_speed)
+            for path in resolved_inputs
         ]
 
         try:
@@ -531,8 +661,13 @@ class VideoMerger:
             ]
         except MediaError as exc:
             raise MergeError(str(exc)) from exc
-        segments = build_schedule(videos, per_video_intervals, per_video_trims)
-        total_duration = sum(segment.duration for segment in segments)
+        segments = build_schedule(
+            videos,
+            per_video_intervals,
+            per_video_trims,
+            per_video_speeds,
+        )
+        total_duration = sum(segment.output_duration for segment in segments)
         width = max(2, videos[0].width - videos[0].width % 2)
         height = max(2, videos[0].height - videos[0].height % 2)
         if self.options.preview:
@@ -751,18 +886,26 @@ def merge_videos(
     no_audio: bool = False,
     fade_in: float = 0.0,
     fade_out: float = 0.0,
-    file_trims: Mapping[Path, tuple[float, float]] | None = None,
+    file_trims: Mapping[
+        Path,
+        TrimRange | Sequence[TrimRange],
+    ]
+    | None = None,
     background_audio_volume: float = 1.0,
     audio_start: float = 0.0,
     audio_fade_in: float = 0.0,
     audio_fade_out: float = 0.0,
     audio_delay: float = 0.0,
     preview: bool = False,
+    speed: float = 1.0,
+    file_speeds: Mapping[Path, float] | None = None,
 ) -> None:
     options = MergeOptions(
         default_interval=interval,
         file_intervals=file_intervals or {},
         file_trims=file_trims or {},
+        default_speed=speed,
+        file_speeds=file_speeds or {},
         audio_track=audio_track,
         audio_from_video=audio_from_video,
         audio_mode=audio_mode,
