@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import os
 import shutil
@@ -11,13 +12,23 @@ from typing import Sequence, TextIO
 from video_merger.media import MediaError, VideoInfo, probe_audio, probe_video
 from video_merger.merge import (
     AudioMode,
+    FitMode,
+    InterleaveStrategy,
     MergeError,
     MergeOptions,
     ProgressCallback,
     VideoMerger,
     build_schedule,
     _preview_output_path,
+    _validate_resolution,
 )
+from video_merger.models import Segment
+from video_merger.schedule_plan import (
+    SchedulePlan,
+    load_schedule_plan,
+    save_schedule_plan,
+)
+from video_merger.scheduler import validate_schedule
 
 
 class _InfoAction(argparse.Action):
@@ -51,6 +62,36 @@ def _positive_speed(value: str) -> float:
     if not math.isfinite(speed) or speed <= 0:
         raise argparse.ArgumentTypeError("speed must be finite and greater than zero")
     return speed
+
+
+def _positive_weight(value: str) -> float:
+    try:
+        weight = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("weight must be a number") from exc
+    if not math.isfinite(weight) or weight <= 0:
+        raise argparse.ArgumentTypeError(
+            "weight must be finite and greater than zero"
+        )
+    return weight
+
+
+def _resolution(value: str) -> tuple[int, int]:
+    dimensions = value.lower().split("x")
+    if len(dimensions) != 2:
+        raise argparse.ArgumentTypeError(
+            "resolution must use the format WIDTHxHEIGHT, for example 1920x1080"
+        )
+    try:
+        resolution = tuple(int(dimension) for dimension in dimensions)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "resolution width and height must be integers"
+        ) from exc
+    try:
+        return _validate_resolution(resolution)
+    except MergeError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _audio_volume(value: str) -> float:
@@ -117,6 +158,21 @@ def _file_speed(value: str) -> tuple[Path, float]:
     return Path(path_text), speed
 
 
+def _file_weight(value: str) -> tuple[Path, float]:
+    path_text, separator, weight_text = value.rpartition("=")
+    if not separator or not path_text or not weight_text:
+        raise argparse.ArgumentTypeError(
+            "use the format VIDEO=WEIGHT, for example clip.mp4=2"
+        )
+    try:
+        weight = _positive_weight(weight_text)
+    except argparse.ArgumentTypeError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid weight for '{path_text}': {exc}"
+        ) from exc
+    return Path(path_text), weight
+
+
 def _file_trim(value: str) -> tuple[Path, tuple[float, float]]:
     path_text, separator, range_text = value.rpartition("=")
     start_text, range_separator, end_text = range_text.partition(":")
@@ -175,6 +231,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.set_defaults(info_requested=False)
     parser.add_argument(
+        "--export-plan",
+        type=Path,
+        metavar="FILE",
+        help="save the generated section schedule to a JSON file while merging",
+    )
+    parser.add_argument(
+        "--import-plan",
+        type=Path,
+        metavar="FILE",
+        help="recreate the exact section schedule from a JSON plan",
+    )
+    parser.add_argument(
         "-i",
         "--interval",
         type=_positive_interval,
@@ -203,6 +271,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="VIDEO=RATE",
         help="override playback speed for an input file (repeatable)",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=[strategy.value for strategy in InterleaveStrategy],
+        default=InterleaveStrategy.ROUND_ROBIN.value,
+        help="section ordering strategy (default: round-robin)",
+    )
+    parser.add_argument(
+        "--weight",
+        action="append",
+        type=_file_weight,
+        default=[],
+        metavar="VIDEO=WEIGHT",
+        help="relative selection weight for an input (weighted strategy only)",
     )
     parser.add_argument(
         "--trim",
@@ -311,6 +393,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="create a lower-resolution preview file instead of the full output",
     )
+    parser.add_argument(
+        "--resolution",
+        type=_resolution,
+        metavar="WIDTHxHEIGHT",
+        help="set output dimensions (both dimensions must be even)",
+    )
+    parser.add_argument(
+        "--fit",
+        choices=[mode.value for mode in FitMode],
+        default=FitMode.PAD.value,
+        help="fit videos by padding, cropping, or stretching (default: pad)",
+    )
+    parser.add_argument(
+        "--log-file",
+        type=Path,
+        metavar="FILE",
+        help="append processing information and FFmpeg errors to this file",
+    )
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     parser.add_argument("--ffprobe", default="ffprobe", help="ffprobe executable")
     return parser
@@ -362,6 +462,7 @@ def _merge_options(
     file_intervals: dict[Path, float],
     file_trims: dict[Path, list[tuple[float, float]]],
     file_speeds: dict[Path, float],
+    file_weights: dict[Path, float],
 ) -> MergeOptions:
     return MergeOptions(
         default_interval=args.interval,
@@ -369,6 +470,10 @@ def _merge_options(
         file_trims=file_trims,
         default_speed=args.speed,
         file_speeds=file_speeds,
+        strategy=InterleaveStrategy(args.strategy),
+        file_weights=file_weights,
+        resolution=args.resolution,
+        fit_mode=FitMode(args.fit),
         audio_track=args.audio_track,
         audio_from_video=args.audio_from_video,
         audio_mode=AudioMode(args.audio_mode),
@@ -400,6 +505,9 @@ def _format_merge_info(
     file_intervals: dict[Path, float],
     file_trims: dict[Path, list[tuple[float, float]]],
     file_speeds: dict[Path, float],
+    file_weights: dict[Path, float],
+    schedule_override: Sequence[Segment] | None = None,
+    export_plan: Path | None = None,
 ) -> str:
     inputs = [Path(path).expanduser().resolve() for path in args.inputs]
     if len(inputs) < 2:
@@ -418,6 +526,10 @@ def _format_merge_info(
     if unmatched_speeds:
         unmatched = ", ".join(str(path) for path in sorted(unmatched_speeds))
         raise MergeError(f"Speed specified for input not provided: {unmatched}.")
+    unmatched_weights = set(file_weights) - input_paths
+    if unmatched_weights:
+        unmatched = ", ".join(str(path) for path in sorted(unmatched_weights))
+        raise MergeError(f"Weight specified for input not provided: {unmatched}.")
 
     try:
         videos = [probe_video(path, options.ffprobe) for path in inputs]
@@ -431,7 +543,18 @@ def _format_merge_info(
     speeds = [
         options.file_speeds.get(path, options.default_speed) for path in inputs
     ]
-    segments = build_schedule(videos, intervals, trims, speeds)
+    weights = [options.file_weights.get(path, 1.0) for path in inputs]
+    if schedule_override is None:
+        segments = build_schedule(
+            videos,
+            intervals,
+            trims,
+            speeds,
+            options.strategy,
+            weights,
+        )
+    else:
+        segments = validate_schedule(videos, schedule_override)
     total_duration = sum(segment.output_duration for segment in segments)
 
     audio_source = options.audio_track or options.audio_from_video
@@ -471,36 +594,69 @@ def _format_merge_info(
         )
     if shutil.which(options.ffmpeg) is None:
         raise MergeError(f"FFmpeg executable not found: '{options.ffmpeg}'.")
+    if export_plan is not None:
+        save_schedule_plan(
+            export_plan,
+            inputs,
+            segments,
+            overwrite=options.overwrite,
+            output=output,
+        )
 
-    lines = ["Merge plan (no output will be created):"]
-    for index, (info, interval, trim, speed) in enumerate(
-        zip(videos, intervals, trims, speeds),
+    lines = [
+        (
+            "Merge plan (video output will not be created; "
+            "schedule plan will be exported):"
+            if export_plan is not None
+            else "Merge plan (no output will be created):"
+        )
+    ]
+    for index, (info, interval, trim, speed, weight) in enumerate(
+        zip(videos, intervals, trims, speeds, weights),
         start=1,
     ):
+        input_details = [_format_video_info(info)]
+        if schedule_override is not None:
+            input_details.append(
+                "Sections in imported schedule: "
+                f"{sum(segment.source_index == index - 1 for segment in segments)}"
+            )
+        else:
+            input_details.extend(
+                [
+                    f"Section interval: {interval:g} seconds",
+                    f"Playback speed: {speed:g}x",
+                    f"Weight: {weight:g}",
+                    (
+                        (
+                            f"Included range: {trim[0][0]:g} to {trim[0][1]:g} seconds"
+                            if len(trim) == 1
+                            else "Included ranges: "
+                            + "; ".join(
+                                f"{start:g} to {end:g} seconds"
+                                for start, end in trim
+                            )
+                        )
+                        if trim is not None
+                        else (
+                            f"Included range: full video (0 to "
+                            f"{info.duration:g} seconds)"
+                        )
+                    ),
+                ]
+            )
         lines.extend(
             [
                 "",
                 f"Input {index}:",
-                _format_video_info(info),
-                f"Section interval: {interval:g} seconds",
-                f"Playback speed: {speed:g}x",
-                (
-                    (
-                        f"Included range: {trim[0][0]:g} to {trim[0][1]:g} seconds"
-                        if len(trim) == 1
-                        else "Included ranges: "
-                        + "; ".join(
-                            f"{start:g} to {end:g} seconds"
-                            for start, end in trim
-                        )
-                    )
-                    if trim is not None
-                    else f"Included range: full video (0 to {info.duration:g} seconds)"
-                ),
+                *input_details,
             ]
         )
     first_video = videos[0]
-    output_width, output_height = first_video.width, first_video.height
+    output_width, output_height = options.resolution or (
+        first_video.width,
+        first_video.height,
+    )
     if options.preview:
         scale = min(1.0, 480 / max(output_width, output_height))
         output_width = max(
@@ -515,9 +671,15 @@ def _format_merge_info(
         [
             "",
             "Merge settings:",
+            *(
+                [f"Schedule source: imported plan ({args.import_plan})"]
+                if args.import_plan is not None
+                else [f"Interleaving strategy: {options.strategy.value}"]
+            ),
             f"Sections: {len(segments)}",
             f"Expected duration: {_format_duration(total_duration)}",
             f"Output resolution: {output_width}x{output_height}",
+            f"Fit mode: {options.fit_mode.value}",
             f"Audio: {'disabled' if options.no_audio else options.audio_mode.value}",
             f"Audio source: {audio_source if audio_source else 'input clip audio'}",
             f"Background audio start: {options.audio_start:g} seconds",
@@ -531,13 +693,24 @@ def _format_merge_info(
             f"Render mode: {'preview' if options.preview else 'full'}",
             f"Output file: {output}",
             f"Overwrite existing output: {'yes' if options.overwrite else 'no'}",
+            *(
+                [f"Exported schedule: {export_plan}"]
+                if export_plan is not None
+                else []
+            ),
         ]
     )
     return "\n".join(lines)
 
 
-def _progress_reporter(stream: TextIO = sys.stderr) -> ProgressCallback:
+def _progress_reporter(
+    stream: TextIO = sys.stderr,
+    logger: logging.Logger | None = None,
+) -> ProgressCallback:
+    next_log_percent = 10
+
     def report(current: float, total: float, speed: str) -> None:
+        nonlocal next_log_percent
         percent = min(100, current / total * 100)
         speed_text = f" | speed {speed}" if speed else ""
         print(
@@ -549,23 +722,118 @@ def _progress_reporter(stream: TextIO = sys.stderr) -> ProgressCallback:
         )
         if current >= total:
             print(file=stream, flush=True)
+        if logger is not None and (
+            percent >= next_log_percent or current >= total
+        ):
+            logger.info(
+                "Encoding progress: %.1f%% (%s / %s)%s",
+                percent,
+                _format_time(current),
+                _format_time(total),
+                f" | speed {speed}" if speed else "",
+            )
+            next_log_percent = (int(percent // 10) + 1) * 10
 
     return report
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+def _configure_file_logger(
+    args: argparse.Namespace,
+) -> tuple[logging.Logger | None, logging.FileHandler | None]:
+    if args.log_file is None:
+        return None, None
+    log_path = args.log_file.expanduser().resolve()
+    protected_paths = [*args.inputs, args.output]
+    if args.info is not None:
+        protected_paths.append(args.info)
+    if args.audio_track is not None:
+        protected_paths.append(args.audio_track)
+    if args.audio_from_video is not None:
+        protected_paths.append(args.audio_from_video)
+    if args.import_plan is not None:
+        protected_paths.append(args.import_plan)
+    if args.export_plan is not None:
+        protected_paths.append(args.export_plan)
+    if args.preview:
+        protected_paths.append(_preview_output_path(args.output))
+    for path in protected_paths:
+        resolved_path = Path(path).expanduser().resolve()
+        if os.path.normcase(str(log_path)) == os.path.normcase(str(resolved_path)):
+            raise MergeError(
+                "The log file path must be different from input and output files."
+            )
+    if not log_path.parent.is_dir():
+        raise MergeError(f"Log file directory does not exist: '{log_path.parent}'.")
+    if log_path.exists() and not log_path.is_file():
+        raise MergeError(f"Log file path is not a file: '{log_path}'.")
+
+    logger = logging.Logger("video_merger.cli_file", logging.INFO)
+    logger.propagate = False
+    handler = logging.FileHandler(log_path, mode="a", encoding="utf-8")
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    )
+    logger.addHandler(handler)
+    return logger, handler
+
+
+def _run_main(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser,
+    logger: logging.Logger | None,
+    imported_plan: SchedulePlan | None,
+) -> int:
     if args.info_requested and args.info is not None:
-        if args.inputs:
+        if args.inputs or args.import_plan is not None or args.export_plan is not None:
+            if logger is not None:
+                logger.error(
+                    "--info VIDEO cannot be combined with merge inputs or schedule plans."
+                )
             parser.error("--info cannot be combined with merge input arguments")
         try:
-            print(_format_video_info(probe_video(args.info.expanduser(), args.ffprobe)))
+            info = probe_video(args.info.expanduser(), args.ffprobe)
+            print(_format_video_info(info))
         except MediaError as exc:
+            if logger is not None:
+                logger.error("Could not inspect video '%s': %s", args.info, exc)
             print(f"{parser.prog}: {exc}", file=sys.stderr)
             return 1
+        if logger is not None:
+            logger.info("Inspected video: %s", args.info)
         return 0
+    if imported_plan is not None:
+        if args.inputs and len(args.inputs) != len(imported_plan.inputs):
+            message = (
+                "When overriding inputs for an imported schedule, provide exactly "
+                f"{len(imported_plan.inputs)} input videos."
+            )
+            if logger is not None:
+                logger.error("%s", message)
+            parser.error(message)
+        if any(
+            (
+                args.interval != 2.0,
+                bool(args.file_interval),
+                args.speed != 1.0,
+                bool(args.file_speed),
+                args.strategy != InterleaveStrategy.ROUND_ROBIN.value,
+                bool(args.weight),
+                bool(args.trim),
+            )
+        ):
+            message = (
+                "section intervals, trims, speeds, weights, and strategy are "
+                "already fixed by --import-plan."
+            )
+            if logger is not None:
+                logger.error("%s", message)
+            parser.error(message)
+        args.inputs = (
+            args.inputs if args.inputs else list(imported_plan.inputs)
+        )
     if len(args.inputs) < 2:
+        if logger is not None:
+            logger.error("At least two input videos are required.")
         parser.error("provide at least two input videos")
     if any(
         value is not None
@@ -577,6 +845,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.audio_delay,
         )
     ) and args.audio_track is None and args.audio_from_video is None:
+        if logger is not None:
+            logger.error("Background audio controls require an audio source.")
         parser.error(
             "background audio options require --audio-from or --audio-from-video"
         )
@@ -584,6 +854,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     for path, interval in args.file_interval:
         resolved_path = path.expanduser().resolve()
         if resolved_path in file_intervals:
+            if logger is not None:
+                logger.error("Interval specified more than once for '%s'.", path)
             parser.error(f"interval specified more than once for '{path}'")
         file_intervals[resolved_path] = interval
     file_trims: dict[Path, list[tuple[float, float]]] = {}
@@ -595,20 +867,70 @@ def main(argv: Sequence[str] | None = None) -> int:
         for path, speed in args.file_speed:
             resolved_path = path.expanduser().resolve()
             if resolved_path in file_speeds:
+                if logger is not None:
+                    logger.error("Speed specified more than once for '%s'.", path)
                 parser.error(f"speed specified more than once for '{path}'")
             file_speeds[resolved_path] = speed
-        options = _merge_options(args, file_intervals, file_trims, file_speeds)
+        file_weights: dict[Path, float] = {}
+        for path, weight in args.weight:
+            resolved_path = path.expanduser().resolve()
+            if resolved_path in file_weights:
+                if logger is not None:
+                    logger.error("Weight specified more than once for '%s'.", path)
+                parser.error(f"weight specified more than once for '{path}'")
+            file_weights[resolved_path] = weight
+        options = _merge_options(
+            args,
+            file_intervals,
+            file_trims,
+            file_speeds,
+            file_weights,
+        )
         if args.info_requested:
-            print(
-                _format_merge_info(
-                    args,
-                    options,
-                    file_intervals,
-                    file_trims,
-                    file_speeds,
-                )
+            report = _format_merge_info(
+                args,
+                options,
+                file_intervals,
+                file_trims,
+                file_speeds,
+                file_weights,
+                (
+                    imported_plan.segments
+                    if imported_plan is not None
+                    else None
+                ),
+                args.export_plan,
             )
+            print(report)
+            if logger is not None:
+                logger.info("%s", report)
             return 0
+        output = _preview_output_path(args.output) if args.preview else args.output
+        if args.import_plan is not None and os.path.normcase(
+            str(args.import_plan.expanduser().resolve())
+        ) == os.path.normcase(str(output.expanduser().resolve())):
+            raise MergeError(
+                "The output path must be different from the imported schedule plan."
+            )
+        if logger is not None:
+            logger.info("Starting %s merge.", "preview" if args.preview else "full")
+            for input_path in args.inputs:
+                logger.info("Input: %s", input_path)
+            logger.info("Output: %s", output)
+            if args.import_plan is not None:
+                logger.info("Imported schedule: %s", args.import_plan)
+            if args.export_plan is not None:
+                logger.info("Exporting schedule: %s", args.export_plan)
+            logger.info(
+                "Settings: strategy=%s, fit=%s, resolution=%s",
+                options.strategy.value,
+                options.fit_mode.value,
+                (
+                    f"{options.resolution[0]}x{options.resolution[1]}"
+                    if options.resolution
+                    else "first input"
+                ),
+            )
         print(
             f"Preparing to merge {len(args.inputs)} videos...",
             file=sys.stderr,
@@ -617,12 +939,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         VideoMerger(options).merge(
             args.inputs,
             args.output,
-            progress_callback=_progress_reporter(),
+            progress_callback=_progress_reporter(logger=logger),
+            log_callback=(
+                (lambda message: logger.warning("FFmpeg: %s", message))
+                if logger is not None
+                else None
+            ),
+            schedule=(
+                imported_plan.segments if imported_plan is not None else None
+            ),
+            export_plan=args.export_plan,
         )
     except MergeError as exc:
+        if logger is not None:
+            logger.error("Merge failed: %s", exc)
         print(file=sys.stderr)
         print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 1
     output = _preview_output_path(args.output) if args.preview else args.output
     print(f"Created {output}")
+    if logger is not None:
+        logger.info("Created output: %s", output)
     return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        imported_plan = (
+            load_schedule_plan(args.import_plan)
+            if args.import_plan is not None
+            else None
+        )
+        if imported_plan is not None and not args.inputs:
+            args.inputs = list(imported_plan.inputs)
+        logger, handler = _configure_file_logger(args)
+    except (MergeError, OSError) as exc:
+        print(f"{parser.prog}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        return _run_main(args, parser, logger, imported_plan)
+    finally:
+        if handler is not None and logger is not None:
+            logger.removeHandler(handler)
+            handler.close()

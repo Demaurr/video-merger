@@ -9,6 +9,14 @@ packages are not required.
 - Python 3.10 or newer
 - FFmpeg and ffprobe available on `PATH`
 
+## Project structure
+
+The project is one Python package in one Git repository, not a monorepo.
+Implementation is separated by responsibility: `models.py` holds options and
+types, `scheduler.py` builds interleaving schedules, `filters.py` creates the
+FFmpeg filter graph, and `engine.py` validates inputs and runs FFmpeg.
+`merge.py` keeps the existing import surface available.
+
 ## Install
 
 From this directory:
@@ -50,6 +58,26 @@ python -m video_merger `
   --overwrite --info
 ```
 
+Export the generated section order to a JSON schedule plan, then import it to
+replay the exact same source sections and ordering:
+
+```powershell
+python -m video_merger --strategy random `
+  --export-plan schedule.json `
+  --output first-render.mp4 first.mp4 second.mp4
+python -m video_merger --import-plan schedule.json `
+  --output replay.mp4
+```
+
+Plans store the ordered source indexes, trim starts, section durations, speeds,
+and resolved input paths. An imported plan uses its saved input paths by
+default; provide positional paths to replace them, keeping the same number and
+order of inputs. Use `--overwrite` to replace an existing plan. The plan fixes
+the interleaving schedule, but rendering options such as output path,
+resolution, fit mode, preview, and audio can still be selected. To inspect the
+schedule and export it without rendering a video, combine `--info` and
+`--export-plan FILE`.
+
 Intervals are in seconds. Each section is taken from each input in turn, in
 the order the files are listed. If a video ends first, it is skipped for later
 rounds. A final partial section is included. `--interval` defaults to 2
@@ -66,6 +94,29 @@ python -m video_merger --interval 2 `
 In this example, `third.mkv` uses the default 2-second interval. File names
 with spaces or `=` characters can be provided in quotes; the interval is
 separated from the file name by the final `=`.
+
+Choose how sections are ordered with `--strategy`:
+
+- `round-robin` (default) alternates sections between inputs.
+- `random` randomly chooses the next input while using every input section once.
+- `sequential` finishes all selected sections from each input in command-line
+  order before moving to the next.
+- `weighted` randomly orders input sections while allocating screen time in
+  proportion to their weights. Set
+  per-input weights with repeatable `--weight VIDEO=VALUE`; unspecified inputs
+  use weight `1`. For example:
+
+```powershell
+python -m video_merger --strategy weighted `
+  --weight "first.mp4=3" `
+  --weight "second.mp4=1" `
+  --output merged.mp4 first.mp4 second.mp4
+```
+
+Weights must be finite and greater than zero. The weighted strategy keeps the
+same total output duration as using each selected range once, looping a video's
+selected ranges as needed and shortening the final section to meet its screen
+time allocation. Weights can only be used with `--strategy weighted`.
 
 Use `--speed RATE` to change the playback speed of all input videos; it defaults
 to `1` (normal speed). Override individual files with repeatable
@@ -122,13 +173,40 @@ Preview mode writes `merged_preview.mp4` (using the requested output name and
 extension), scales the longest dimension to at most 480 pixels, and uses faster
 encoding. It creates only the preview; rerun the command without `--preview`
 to create the full-resolution output. The same trim, interval, and audio
-options apply to the preview.
+options apply to the preview. Use `--resolution WIDTHxHEIGHT` to set the
+dimensions of the full output; previews scale that requested frame to at most
+480 pixels on its longest side while preserving its aspect ratio:
 
-Inputs are normalized to the first video's dimensions (preserving aspect ratio
-with padding), 30 fps, H.264 video, and AAC stereo audio. Inputs without audio
-receive silence so the output has a continuous audio stream. The output is
-re-encoded once, allowing different input formats, dimensions, and audio
-layouts to be combined consistently.
+```powershell
+python -m video_merger --preview --resolution 1920x1080 `
+  --output landscape.mp4 first.mp4 second.mp4
+python -m video_merger --preview --resolution 1280x720 `
+  --output hd.mp4 first.mp4 second.mp4
+python -m video_merger --preview --resolution 1080x1920 `
+  --output portrait.mp4 first.mp4 second.mp4
+```
+
+Width and height must be even integers of at least 2 pixels. Without
+`--resolution`, the output uses the first video's dimensions. By default,
+inputs are scaled to fit the output frame with their aspect ratio preserved
+and padded where necessary. Choose another fit mode with `--fit`:
+
+- `pad` preserves the full image and fills unused space (default).
+- `crop` preserves the aspect ratio and trims the edges to fill the frame.
+- `stretch` fills the frame exactly and may distort the image.
+
+For example, `--resolution 1080x1920 --fit crop` creates a cropped portrait
+output. All outputs use 30 fps, H.264 video, and AAC stereo audio.
+Inputs without audio receive silence so the output has a continuous audio
+stream. The output is re-encoded once, allowing different input formats,
+dimensions, and audio layouts to be combined consistently.
+
+Use `--log-file merger.log` to append processing details, periodic encoding
+progress, FFmpeg warnings, and handled merge errors to a log file. Command-line
+syntax errors that happen before the log path is safely initialized, failures
+to open the log itself, and unexpected programming exceptions may only appear
+on stderr or as a traceback. The log file's directory must already exist, and
+the log path must not match an input or output file.
 The tool rejects schedules that would create more than 10,000 sections.
 During encoding, the CLI reports progress, elapsed output time, and FFmpeg's
 encoding speed in the terminal.
