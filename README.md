@@ -40,6 +40,21 @@ In this example, `third.mkv` uses the default 2-second interval. File names
 with spaces or `=` characters can be provided in quotes; the interval is
 separated from the file name by the final `=`.
 
+Use repeatable `--trim "VIDEO=START:END"` options to include only a portion of
+an input video. Times are in seconds, measured from the beginning of that
+video; the end must be later than the start and no later than the video end.
+Any input without a trim uses its full duration:
+
+```powershell
+python -m video_merger `
+  --trim "first.mp4=10:40" `
+  --trim "second.mp4=5:25" `
+  --output merged.mp4 first.mp4 second.mp4
+```
+
+File names containing `=` are supported; the final `=` separates the path
+from the trim range.
+
 The output defaults to `merged.mp4`. Existing outputs are not replaced unless
 `--overwrite` is supplied:
 

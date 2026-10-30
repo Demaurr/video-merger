@@ -62,6 +62,38 @@ def _file_interval(value: str) -> tuple[Path, float]:
     return Path(path_text), interval
 
 
+def _file_trim(value: str) -> tuple[Path, tuple[float, float]]:
+    path_text, separator, range_text = value.rpartition("=")
+    start_text, range_separator, end_text = range_text.partition(":")
+    if (
+        not separator
+        or not path_text
+        or not range_separator
+        or not start_text
+        or not end_text
+        or ":" in end_text
+    ):
+        raise argparse.ArgumentTypeError(
+            "use the format VIDEO=START:END, for example clip.mp4=10:40"
+        )
+    try:
+        start, end = float(start_text), float(end_text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "trim start and end times must be numbers"
+        ) from exc
+    if (
+        not math.isfinite(start)
+        or not math.isfinite(end)
+        or start < 0
+        or end <= start
+    ):
+        raise argparse.ArgumentTypeError(
+            "trim times must be finite, with start >= 0 and end > start"
+        )
+    return Path(path_text), (start, end)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="video-merger",
@@ -88,6 +120,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="VIDEO=SECONDS",
         help="override the section duration for an input file (repeatable)",
+    )
+    parser.add_argument(
+        "--trim",
+        action="append",
+        type=_file_trim,
+        default=[],
+        metavar="VIDEO=START:END",
+        help="include only the selected time range from an input video (repeatable)",
     )
     audio_source = parser.add_mutually_exclusive_group()
     audio_source.add_argument(
@@ -190,6 +230,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if resolved_path in file_intervals:
             parser.error(f"interval specified more than once for '{path}'")
         file_intervals[resolved_path] = interval
+    file_trims: dict[Path, tuple[float, float]] = {}
+    for path, trim in args.trim:
+        resolved_path = path.expanduser().resolve()
+        if resolved_path in file_trims:
+            parser.error(f"trim specified more than once for '{path}'")
+        file_trims[resolved_path] = trim
     try:
         print(
             f"Preparing to merge {len(args.inputs)} videos...",
@@ -200,6 +246,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             MergeOptions(
                 default_interval=args.interval,
                 file_intervals=file_intervals,
+                file_trims=file_trims,
                 audio_track=args.audio_track,
                 audio_from_video=args.audio_from_video,
                 audio_mode=AudioMode(args.audio_mode),

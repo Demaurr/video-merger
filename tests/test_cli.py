@@ -4,7 +4,7 @@ import argparse
 import unittest
 from pathlib import Path
 
-from video_merger.cli import _file_interval, build_parser
+from video_merger.cli import _file_interval, _file_trim, build_parser
 
 
 class CliIntervalTests(unittest.TestCase):
@@ -13,6 +13,7 @@ class CliIntervalTests(unittest.TestCase):
 
         self.assertEqual(args.interval, 2.0)
         self.assertEqual(args.file_interval, [])
+        self.assertEqual(args.trim, [])
         self.assertIsNone(args.audio_track)
         self.assertIsNone(args.audio_from_video)
         self.assertFalse(args.no_audio)
@@ -109,6 +110,45 @@ class CliIntervalTests(unittest.TestCase):
     def test_file_interval_requires_a_positive_duration(self) -> None:
         with self.assertRaisesRegex(argparse.ArgumentTypeError, "greater than zero"):
             _file_interval("clip.mp4=0")
+
+    def test_trim_parses_start_and_end_after_final_equals_sign(self) -> None:
+        path, trim = _file_trim("clips=final.mp4=10:40.5")
+
+        self.assertEqual(path, Path("clips=final.mp4"))
+        self.assertEqual(trim, (10, 40.5))
+
+    def test_trim_option_accepts_multiple_inputs_and_seconds(self) -> None:
+        args = build_parser().parse_args(
+            [
+                "--trim",
+                "first.mp4=10:40",
+                "--trim",
+                "second.mp4=5:25",
+                "first.mp4",
+                "second.mp4",
+            ]
+        )
+
+        self.assertEqual(
+            args.trim,
+            [
+                (Path("first.mp4"), (10.0, 40.0)),
+                (Path("second.mp4"), (5.0, 25.0)),
+            ],
+        )
+
+    def test_trim_requires_finite_increasing_nonnegative_times(self) -> None:
+        for value in (
+            "clip.mp4=1",
+            "clip.mp4=1:2:3",
+            "clip.mp4=-1:2",
+            "clip.mp4=2:2",
+            "clip.mp4=1:inf",
+        ):
+            with self.subTest(value=value), self.assertRaises(
+                argparse.ArgumentTypeError
+            ):
+                _file_trim(value)
 
 
 if __name__ == "__main__":

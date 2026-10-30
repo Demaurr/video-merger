@@ -86,6 +86,43 @@ class BuildScheduleTests(unittest.TestCase):
         with self.assertRaisesRegex(MergeError, "greater than zero"):
             build_schedule(videos, [1, 0])
 
+    def test_schedules_only_the_selected_ranges(self) -> None:
+        schedule = build_schedule(
+            [video("first.mp4", 5), video("second.mp4", 4)],
+            [1, 1.5],
+            [(1, 3.25), (0.5, 2)],
+        )
+
+        self.assertEqual(
+            schedule,
+            [
+                Segment(0, 1, 1),
+                Segment(1, 0.5, 1.5),
+                Segment(0, 2, 1),
+                Segment(0, 3, 0.25),
+            ],
+        )
+
+    def test_untrimmed_inputs_use_the_full_duration(self) -> None:
+        videos = [video("first.mp4", 2.5), video("second.mp4", 1.5)]
+
+        self.assertEqual(
+            build_schedule(videos, 1, [None, None]),
+            build_schedule(videos, 1),
+        )
+
+    def test_rejects_invalid_or_out_of_bounds_trims(self) -> None:
+        videos = [video("first.mp4", 2), video("second.mp4", 2)]
+
+        with self.assertRaisesRegex(MergeError, "one trim range for each"):
+            build_schedule(videos, 1, [(0, 1)])
+        with self.assertRaisesRegex(MergeError, "start >= 0"):
+            build_schedule(videos, 1, [(-1, 1), None])
+        with self.assertRaisesRegex(MergeError, "end > start"):
+            build_schedule(videos, 1, [(1, 1), None])
+        with self.assertRaisesRegex(MergeError, "exceeds the duration"):
+            build_schedule(videos, 1, [(0, 3), None])
+
     def test_audio_track_graph_mixes_or_replaces_audio(self) -> None:
         videos = [video("first.mp4", 1), video("second.mp4", 1)]
         segments = build_schedule(videos, 1)
@@ -213,6 +250,27 @@ class MergeValidationTests(unittest.TestCase):
                         MergeOptions(1, file_intervals={unused: 0.5})
                     ).merge([first, second], output)
 
+    def test_rejects_a_trim_for_an_unprovided_input(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.mp4"
+            second = root / "second.mp4"
+            unused = root / "unused.mp4"
+            output = root / "merged.mp4"
+            first.touch()
+            second.touch()
+            with patch("video_merger.merge.shutil.which", return_value="ffmpeg"):
+                with self.assertRaisesRegex(MergeError, "Trim specified.*input not provided"):
+                    VideoMerger(
+                        MergeOptions(file_trims={unused: (0.5, 1.5)})
+                    ).merge([first, second], output)
+
+    def test_merge_options_reject_invalid_trim_ranges(self) -> None:
+        with self.assertRaisesRegex(MergeError, "start >= 0"):
+            MergeOptions(file_trims={Path("first.mp4"): (-1, 2)})
+        with self.assertRaisesRegex(MergeError, "start and end time"):
+            MergeOptions(file_trims={Path("first.mp4"): (1,)})
+
     def test_replace_is_the_default_audio_mode(self) -> None:
         self.assertEqual(MergeOptions().audio_mode, AudioMode.REPLACE)
 
@@ -234,6 +292,109 @@ class MergeValidationTests(unittest.TestCase):
 
 
 class MergeIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "FFmpeg and ffprobe are required for integration tests",
+    )
+    def test_trim_options_limit_each_input_to_the_selected_range(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.mp4"
+            second = root / "second.mp4"
+            output = root / "trimmed.mp4"
+            for path, base_color, trimmed_color in (
+                (first, "red", "blue"),
+                (second, "green", "yellow"),
+            ):
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c={base_color}:s=64x48:r=30:d=1",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=440:duration=1",
+                        "-vf",
+                        "drawbox=x=0:y=0:w=iw:h=ih:"
+                        f"color={trimmed_color}:t=fill:enable='gte(t,0.5)'",
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-shortest",
+                        str(path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "video_merger",
+                    "--interval",
+                    "0.4",
+                    "--trim",
+                    f"{first}=0.5:1",
+                    "--trim",
+                    f"{second}=0.5:1",
+                    "--output",
+                    str(output),
+                    str(first),
+                    str(second),
+                ],
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            merged = probe_video(output)
+            self.assertAlmostEqual(merged.duration, 1, delta=0.15)
+            self.assertTrue(merged.has_audio)
+
+            def sample_rgb(timestamp: str) -> tuple[int, int, int]:
+                frame = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        str(output),
+                        "-ss",
+                        timestamp,
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=1:1:flags=area,format=rgb24",
+                        "-f",
+                        "rawvideo",
+                        "-",
+                    ],
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(len(frame.stdout), 3)
+                return frame.stdout[0], frame.stdout[1], frame.stdout[2]
+
+            first_section = sample_rgb("0.2")
+            second_section = sample_rgb("0.7")
+            self.assertGreater(first_section[2], first_section[0] + 50)
+            self.assertGreater(second_section[0], second_section[2] + 50)
+            self.assertGreater(second_section[1], second_section[2] + 50)
+
     @unittest.skipUnless(
         shutil.which("ffmpeg") and shutil.which("ffprobe"),
         "FFmpeg and ffprobe are required for integration tests",
