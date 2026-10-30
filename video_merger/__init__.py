@@ -2,10 +2,18 @@
 
 from video_merger.merge import (
     AudioMode,
+    FitMode,
     MergeError,
     MergeOptions,
     VideoMerger,
     merge_videos,
 )
 
-__all__ = ["AudioMode", "MergeError", "MergeOptions", "VideoMerger", "merge_videos"]
+__all__ = [
+    "AudioMode",
+    "FitMode",
+    "MergeError",
+    "MergeOptions",
+    "VideoMerger",
+    "merge_videos",
+]

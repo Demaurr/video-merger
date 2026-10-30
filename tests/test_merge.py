@@ -15,6 +15,8 @@ from unittest.mock import patch
 from video_merger.media import VideoInfo, probe_video
 from video_merger.merge import (
     AudioMode,
+    FitMode,
+    InterleaveStrategy,
     MergeError,
     MergeOptions,
     Segment,
@@ -46,6 +48,75 @@ class BuildScheduleTests(unittest.TestCase):
                 Segment(1, 2, 1.5),
                 Segment(0, 4, 1),
             ],
+        )
+
+    def test_sequential_strategy_finishes_each_video_in_input_order(self) -> None:
+        schedule = build_schedule(
+            [video("first.mp4", 2), video("second.mp4", 2)],
+            1,
+            strategy=InterleaveStrategy.SEQUENTIAL,
+        )
+
+        self.assertEqual(
+            [segment.source_index for segment in schedule],
+            [0, 0, 1, 1],
+        )
+
+    def test_random_strategy_randomizes_video_selection_but_uses_all_sections(
+        self,
+    ) -> None:
+        with patch(
+            "video_merger.scheduler.random.choice",
+            side_effect=[2, 0, 1, 0],
+        ):
+            schedule = build_schedule(
+                [
+                    video("first.mp4", 2),
+                    video("second.mp4", 1),
+                    video("third.mp4", 1),
+                ],
+                1,
+                strategy=InterleaveStrategy.RANDOM,
+            )
+
+        self.assertEqual(
+            [(segment.source_index, segment.start) for segment in schedule],
+            [(2, 0), (0, 0), (1, 0), (0, 1)],
+        )
+
+    def test_weighted_strategy_reuses_ranges_and_preserves_total_duration(self) -> None:
+        with patch(
+            "video_merger.scheduler.random.choices",
+            side_effect=[(0,), (0,), (1,), (1,), (0,)],
+        ) as choose_source:
+            schedule = build_schedule(
+                [video("first.mp4", 2), video("second.mp4", 2)],
+                1,
+                speeds=[1, 2],
+                strategy=InterleaveStrategy.WEIGHTED,
+                weights=[3, 1],
+            )
+
+        self.assertEqual(
+            [(segment.source_index, segment.start) for segment in schedule],
+            [(0, 0), (0, 1), (1, 0), (1, 1), (0, 0)],
+        )
+        self.assertEqual(
+            sum(segment.output_duration for segment in schedule),
+            3,
+        )
+        self.assertAlmostEqual(
+            sum(segment.output_duration for segment in schedule if segment.source_index == 0),
+            2.25,
+        )
+        self.assertAlmostEqual(
+            sum(segment.output_duration for segment in schedule if segment.source_index == 1),
+            0.75,
+        )
+        self.assertAlmostEqual(schedule[-1].duration, 0.25)
+        self.assertEqual(
+            choose_source.call_args_list[0].kwargs["weights"],
+            [1.0, 1 / 3],
         )
 
     def test_rejects_invalid_interval_or_too_few_inputs(self) -> None:
@@ -118,6 +189,33 @@ class BuildScheduleTests(unittest.TestCase):
         self.assertIn("setpts=(PTS-STARTPTS)/0.25", graph)
         self.assertIn("atempo=0.5,atempo=0.5", graph)
         self.assertIn("atrim=duration=4.000000000", graph)
+
+    def test_fit_modes_generate_padding_crop_and_stretch_filters(self) -> None:
+        videos = [video("first.mp4", 1), video("second.mp4", 1)]
+        schedule = build_schedule(videos, 1)
+
+        pad_graph = _filter_graph(videos, schedule, 1280, 720)
+        crop_graph = _filter_graph(
+            videos,
+            schedule,
+            1280,
+            720,
+            fit_mode=FitMode.CROP,
+        )
+        stretch_graph = _filter_graph(
+            videos,
+            schedule,
+            1280,
+            720,
+            fit_mode=FitMode.STRETCH,
+        )
+
+        self.assertIn("scale=1280:720:force_original_aspect_ratio=decrease", pad_graph)
+        self.assertIn("pad=1280:720:(ow-iw)/2:(oh-ih)/2", pad_graph)
+        self.assertIn("scale=1280:720:force_original_aspect_ratio=increase", crop_graph)
+        self.assertIn("crop=1280:720", crop_graph)
+        self.assertIn("scale=1280:720,setsar=1", stretch_graph)
+        self.assertNotIn("force_original_aspect_ratio", stretch_graph)
 
     def test_rejects_missing_or_invalid_per_input_intervals(self) -> None:
         videos = [video("first.mp4", 1), video("second.mp4", 1)]
@@ -308,6 +406,33 @@ class BuildScheduleTests(unittest.TestCase):
 
 
 class MergeValidationTests(unittest.TestCase):
+    def test_merge_options_validate_fit_mode(self) -> None:
+        self.assertEqual(MergeOptions(fit_mode="crop").fit_mode, FitMode.CROP)
+        with self.assertRaisesRegex(MergeError, "Fit mode must be one of"):
+            MergeOptions(fit_mode="unknown")
+
+    def test_merge_options_validate_custom_resolution(self) -> None:
+        self.assertEqual(MergeOptions(resolution=(1920, 1080)).resolution, (1920, 1080))
+        for resolution in ((0, 720), (1921, 1080), (1920, 1081), (True, 720)):
+            with self.subTest(resolution=resolution), self.assertRaisesRegex(
+                MergeError, "positive even width and height"
+            ):
+                MergeOptions(resolution=resolution)
+
+    def test_merge_options_validate_strategy_and_weight_configuration(self) -> None:
+        with self.assertRaisesRegex(MergeError, "Strategy must be one of"):
+            MergeOptions(strategy="unknown")
+        for weight in (0, -1, math.inf, math.nan, True):
+            with self.subTest(weight=weight), self.assertRaisesRegex(
+                MergeError, "weight.*finite.*greater than zero"
+            ):
+                MergeOptions(
+                    strategy=InterleaveStrategy.WEIGHTED,
+                    file_weights={Path("first.mp4"): weight},
+                )
+        with self.assertRaisesRegex(MergeError, "require the weighted strategy"):
+            MergeOptions(file_weights={Path("first.mp4"): 2})
+
     def test_rejects_output_matching_an_input(self) -> None:
         with self.assertRaisesRegex(MergeError, "different from every input"):
             merge_videos(
@@ -325,7 +450,7 @@ class MergeValidationTests(unittest.TestCase):
             first.touch()
             second.touch()
             output.touch()
-            with patch("video_merger.merge.shutil.which", return_value="ffmpeg"):
+            with patch("video_merger.engine.shutil.which", return_value="ffmpeg"):
                 with self.assertRaisesRegex(MergeError, "already exists"):
                     merge_videos([first, second], output, 1)
 
@@ -345,7 +470,7 @@ class MergeValidationTests(unittest.TestCase):
             output = root / "merged.mp4"
             first.touch()
             second.touch()
-            with patch("video_merger.merge.shutil.which", return_value="ffmpeg"):
+            with patch("video_merger.engine.shutil.which", return_value="ffmpeg"):
                 with self.assertRaisesRegex(MergeError, "input not provided"):
                     VideoMerger(
                         MergeOptions(1, file_intervals={unused: 0.5})
@@ -360,7 +485,7 @@ class MergeValidationTests(unittest.TestCase):
             output = root / "merged.mp4"
             first.touch()
             second.touch()
-            with patch("video_merger.merge.shutil.which", return_value="ffmpeg"):
+            with patch("video_merger.engine.shutil.which", return_value="ffmpeg"):
                 with self.assertRaisesRegex(MergeError, "Trim specified.*input not provided"):
                     VideoMerger(
                         MergeOptions(file_trims={unused: (0.5, 1.5)})
@@ -613,7 +738,9 @@ class MergeIntegrationTests(unittest.TestCase):
         shutil.which("ffmpeg") and shutil.which("ffprobe"),
         "FFmpeg and ffprobe are required for integration tests",
     )
-    def test_preview_creates_scaled_preview_without_full_output(self) -> None:
+    def test_preview_scales_default_and_custom_resolutions_without_full_output(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             first = root / "first.mp4"
@@ -670,6 +797,110 @@ class MergeIntegrationTests(unittest.TestCase):
             self.assertEqual((preview_info.width, preview_info.height), (480, 270))
             self.assertTrue(preview_info.has_audio)
             self.assertAlmostEqual(preview_info.duration, 1, delta=0.15)
+
+            for name, resolution, expected_size in (
+                ("full_hd", "1920x1080", (480, 270)),
+                ("hd", "1280x720", (480, 270)),
+                ("portrait", "1080x1920", (270, 480)),
+            ):
+                with self.subTest(resolution=resolution):
+                    custom_output = root / f"{name}.mp4"
+                    custom_preview = root / f"{name}_preview.mp4"
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "video_merger",
+                            "--preview",
+                            "--resolution",
+                            resolution,
+                            "--interval",
+                            "0.25",
+                            "--output",
+                            str(custom_output),
+                            str(first),
+                            str(second),
+                        ],
+                        cwd=Path(__file__).resolve().parents[1],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(custom_preview.is_file())
+                    self.assertFalse(custom_output.exists())
+                    custom_info = probe_video(custom_preview)
+                    self.assertEqual(
+                        (custom_info.width, custom_info.height),
+                        expected_size,
+                    )
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "FFmpeg and ffprobe are required for integration tests",
+    )
+    def test_cli_renders_each_fit_mode_at_custom_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "landscape.mp4"
+            second = root / "portrait.mp4"
+            for path, color, size in (
+                (first, "red", "640x360"),
+                (second, "blue", "360x640"),
+            ):
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c={color}:s={size}:r=30:d=0.5",
+                        "-an",
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        str(path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            for fit_mode in ("pad", "crop", "stretch"):
+                with self.subTest(fit_mode=fit_mode):
+                    output = root / f"{fit_mode}.mp4"
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "video_merger",
+                            "--fit",
+                            fit_mode,
+                            "--resolution",
+                            "320x240",
+                            "--interval",
+                            "0.25",
+                            "--no-audio",
+                            "--output",
+                            str(output),
+                            str(first),
+                            str(second),
+                        ],
+                        cwd=Path(__file__).resolve().parents[1],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    output_info = probe_video(output)
+                    self.assertEqual(
+                        (output_info.width, output_info.height),
+                        (320, 240),
+                    )
 
     @unittest.skipUnless(
         shutil.which("ffmpeg") and shutil.which("ffprobe"),
