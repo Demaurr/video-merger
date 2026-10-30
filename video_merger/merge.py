@@ -50,6 +50,12 @@ class MergeOptions:
     ffmpeg: str = "ffmpeg"
     ffprobe: str = "ffprobe"
     file_trims: Mapping[Path, tuple[float, float]] = field(default_factory=dict)
+    background_audio_volume: float = 1.0
+    audio_start: float = 0.0
+    audio_fade_in: float = 0.0
+    audio_fade_out: float = 0.0
+    audio_delay: float = 0.0
+    preview: bool = False
 
     def __post_init__(self) -> None:
         _validate_interval(self.default_interval, "The default interval")
@@ -112,12 +118,29 @@ class MergeOptions:
             valid_volume = False
         if not valid_volume:
             raise MergeError("Audio volume must be a multiplier between 0 and 2.")
+        _validate_audio_volume(self.background_audio_volume)
         _validate_fade(self.fade_in, "Fade-in duration")
         _validate_fade(self.fade_out, "Fade-out duration")
+        _validate_fade(self.audio_start, "Audio start offset")
+        _validate_fade(self.audio_fade_in, "Audio fade-in duration")
+        _validate_fade(self.audio_fade_out, "Audio fade-out duration")
+        _validate_fade(self.audio_delay, "Audio delay")
         if self.no_audio and (
             self.audio_track is not None or self.audio_from_video is not None
         ):
             raise MergeError("Audio sources cannot be used together with no-audio mode.")
+        if (
+            self.audio_track is None
+            and self.audio_from_video is None
+            and (
+                self.background_audio_volume != 1
+                or self.audio_start != 0
+                or self.audio_fade_in != 0
+                or self.audio_fade_out != 0
+                or self.audio_delay != 0
+            )
+        ):
+            raise MergeError("Background audio options require an audio source.")
 
 
 def _validate_interval(interval: float, description: str) -> None:
@@ -143,6 +166,21 @@ def _validate_fade(duration: float, description: str) -> None:
     if not valid:
         raise MergeError(
             f"{description} must be a finite number greater than or equal to zero."
+        )
+
+
+def _validate_audio_volume(volume: float) -> None:
+    if not isinstance(volume, (int, float)) or isinstance(volume, bool):
+        raise MergeError(
+            "Background audio volume must be a multiplier between 0 and 2."
+        )
+    try:
+        valid = math.isfinite(volume) and 0 <= volume <= 2
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise MergeError(
+            "Background audio volume must be a multiplier between 0 and 2."
         )
 
 
@@ -262,6 +300,11 @@ def _filter_graph(
     audio_volume: float = 1.0,
     fade_in: float = 0.0,
     fade_out: float = 0.0,
+    background_audio_volume: float = 1.0,
+    audio_start: float = 0.0,
+    audio_fade_in: float = 0.0,
+    audio_fade_out: float = 0.0,
+    audio_delay: float = 0.0,
 ) -> str:
     filters: list[str] = []
     concat_inputs: list[str] = []
@@ -335,13 +378,48 @@ def _filter_graph(
 
     audio_label = "basea"
     if include_audio and audio_track_index is not None:
-        filters.append(
-            f"[{audio_track_index}:a:0]"
-            "aresample=48000,"
-            "aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"atrim=duration={_timestamp(total_duration)},"
-            "asetpts=PTS-STARTPTS[track]"
-        )
+        available_duration = max(0, total_duration - audio_delay)
+        if available_duration == 0:
+            filters.append(
+                "anullsrc=r=48000:cl=stereo,"
+                f"atrim=duration={_timestamp(total_duration)},"
+                "asetpts=PTS-STARTPTS[track]"
+            )
+        else:
+            track_filters = [
+                "aresample=48000",
+                "aformat=sample_fmts=fltp:channel_layouts=stereo",
+                f"atrim=start={_timestamp(audio_start)}",
+                "asetpts=PTS-STARTPTS",
+            ]
+            if background_audio_volume != 1:
+                track_filters.append(
+                    f"volume={background_audio_volume}:precision=float"
+                )
+            if audio_fade_in > 0:
+                track_filters.append(
+                    f"afade=t=in:st=0:d="
+                    f"{_timestamp(min(audio_fade_in, available_duration))}"
+                )
+            if audio_fade_out > 0:
+                track_filters.append(
+                    f"afade=t=out:st="
+                    f"{_timestamp(max(0, available_duration - audio_fade_out))}:d="
+                    f"{_timestamp(min(audio_fade_out, available_duration))}"
+                )
+            track_filters.append(
+                f"atrim=duration={_timestamp(available_duration)}"
+            )
+            if audio_delay > 0:
+                delay_milliseconds = audio_delay * 1000
+                if not math.isfinite(delay_milliseconds):
+                    raise MergeError("Audio delay is too large.")
+                track_filters.append(
+                    f"adelay=delays={_timestamp(delay_milliseconds)}:all=1"
+                )
+            filters.append(
+                f"[{audio_track_index}:a:0]{','.join(track_filters)}[track]"
+            )
         if audio_mode is AudioMode.MIX:
             filters.append(
                 "[basea][track]amix=inputs=2:duration=first:"
@@ -392,6 +470,8 @@ class VideoMerger:
 
         resolved_inputs = [Path(path).expanduser().resolve() for path in inputs]
         output = Path(output).expanduser().resolve()
+        if self.options.preview:
+            output = _preview_output_path(output)
         if any(_same_path(path, output) for path in resolved_inputs):
             raise MergeError("The output path must be different from every input path.")
         for path in resolved_inputs:
@@ -455,6 +535,10 @@ class VideoMerger:
         total_duration = sum(segment.duration for segment in segments)
         width = max(2, videos[0].width - videos[0].width % 2)
         height = max(2, videos[0].height - videos[0].height % 2)
+        if self.options.preview:
+            scale = min(1.0, 480 / max(width, height))
+            width = max(2, int(width * scale) - int(width * scale) % 2)
+            height = max(2, int(height * scale) - int(height * scale) % 2)
         audio_track_index = (
             len(resolved_inputs)
             if audio_track is not None and not self.options.no_audio
@@ -473,6 +557,11 @@ class VideoMerger:
             audio_volume=self.options.audio_volume,
             fade_in=self.options.fade_in,
             fade_out=self.options.fade_out,
+            background_audio_volume=self.options.background_audio_volume,
+            audio_start=self.options.audio_start,
+            audio_fade_in=self.options.audio_fade_in,
+            audio_fade_out=self.options.audio_fade_out,
+            audio_delay=self.options.audio_delay,
         )
 
         temporary_output: Path | None = None
@@ -511,10 +600,19 @@ class VideoMerger:
             if include_audio:
                 command.extend(["-map", "[outa]"])
             command.extend(
-                ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+                [
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast" if self.options.preview else "veryfast",
+                    "-crf",
+                    "32" if self.options.preview else "20",
+                ]
             )
             if include_audio:
-                command.extend(["-c:a", "aac", "-b:a", "192k"])
+                command.extend(
+                    ["-c:a", "aac", "-b:a", "96k" if self.options.preview else "192k"]
+                )
             if output.suffix.lower() in {
                 ".mp4",
                 ".m4v",
@@ -551,6 +649,10 @@ def _same_path(first: Path, second: Path) -> bool:
     return os.path.normcase(str(first.resolve())) == os.path.normcase(
         str(second.resolve())
     )
+
+
+def _preview_output_path(output: Path) -> Path:
+    return output.with_name(f"{output.stem}_preview{output.suffix}")
 
 
 def _run_ffmpeg(
@@ -650,6 +752,12 @@ def merge_videos(
     fade_in: float = 0.0,
     fade_out: float = 0.0,
     file_trims: Mapping[Path, tuple[float, float]] | None = None,
+    background_audio_volume: float = 1.0,
+    audio_start: float = 0.0,
+    audio_fade_in: float = 0.0,
+    audio_fade_out: float = 0.0,
+    audio_delay: float = 0.0,
+    preview: bool = False,
 ) -> None:
     options = MergeOptions(
         default_interval=interval,
@@ -665,6 +773,12 @@ def merge_videos(
         overwrite=overwrite,
         ffmpeg=ffmpeg,
         ffprobe=ffprobe,
+        background_audio_volume=background_audio_volume,
+        audio_start=audio_start,
+        audio_fade_in=audio_fade_in,
+        audio_fade_out=audio_fade_out,
+        audio_delay=audio_delay,
+        preview=preview,
     )
     VideoMerger(options).merge(
         inputs,
