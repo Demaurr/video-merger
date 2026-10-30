@@ -1,0 +1,603 @@
+from __future__ import annotations
+
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+from collections import deque
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from types import MappingProxyType
+from typing import Callable, Mapping, Sequence
+
+from video_merger.media import MediaError, VideoInfo, probe_audio, probe_video
+
+MAX_SEGMENTS = 10_000
+ProgressCallback = Callable[[float, float, str], None]
+
+
+class AudioMode(str, Enum):
+    MIX = "mix"
+    REPLACE = "replace"
+
+
+class MergeError(Exception):
+    """Raised when videos cannot be merged."""
+
+
+@dataclass(frozen=True, slots=True)
+class Segment:
+    source_index: int
+    start: float
+    duration: float
+
+
+@dataclass(frozen=True, slots=True)
+class MergeOptions:
+    default_interval: float = 2.0
+    file_intervals: Mapping[Path, float] = field(default_factory=dict)
+    audio_track: Path | None = None
+    audio_from_video: Path | None = None
+    audio_mode: AudioMode = AudioMode.REPLACE
+    audio_volume: float = 1.0
+    fade_in: float = 0.0
+    fade_out: float = 0.0
+    no_audio: bool = False
+    overwrite: bool = False
+    ffmpeg: str = "ffmpeg"
+    ffprobe: str = "ffprobe"
+
+    def __post_init__(self) -> None:
+        _validate_interval(self.default_interval, "The default interval")
+        normalized: dict[Path, float] = {}
+        for path, interval in self.file_intervals.items():
+            resolved_path = Path(path).expanduser().resolve()
+            _validate_interval(interval, f"The interval for '{path}'")
+            if resolved_path in normalized:
+                raise MergeError(
+                    f"An interval was specified more than once for '{path}'."
+                )
+            normalized[resolved_path] = interval
+        object.__setattr__(self, "file_intervals", MappingProxyType(normalized))
+        if self.audio_track is not None and self.audio_from_video is not None:
+            raise MergeError(
+                "Choose either an external audio track or an input video audio source."
+            )
+        if self.audio_track is not None:
+            object.__setattr__(
+                self,
+                "audio_track",
+                Path(self.audio_track).expanduser().resolve(),
+            )
+        if self.audio_from_video is not None:
+            object.__setattr__(
+                self,
+                "audio_from_video",
+                Path(self.audio_from_video).expanduser().resolve(),
+            )
+        try:
+            audio_mode = AudioMode(self.audio_mode)
+        except (TypeError, ValueError) as exc:
+            raise MergeError(
+                f"Audio mode must be '{AudioMode.MIX.value}' or "
+                f"'{AudioMode.REPLACE.value}'."
+            ) from exc
+        object.__setattr__(self, "audio_mode", audio_mode)
+        if not isinstance(self.audio_volume, (int, float)) or isinstance(
+            self.audio_volume, bool
+        ):
+            raise MergeError("Audio volume must be a multiplier between 0 and 2.")
+        try:
+            valid_volume = (
+                math.isfinite(self.audio_volume) and 0 <= self.audio_volume <= 2
+            )
+        except OverflowError:
+            valid_volume = False
+        if not valid_volume:
+            raise MergeError("Audio volume must be a multiplier between 0 and 2.")
+        _validate_fade(self.fade_in, "Fade-in duration")
+        _validate_fade(self.fade_out, "Fade-out duration")
+        if self.no_audio and (
+            self.audio_track is not None or self.audio_from_video is not None
+        ):
+            raise MergeError("Audio sources cannot be used together with no-audio mode.")
+
+
+def _validate_interval(interval: float, description: str) -> None:
+    if not isinstance(interval, (int, float)) or isinstance(interval, bool):
+        raise MergeError(f"{description} must be a finite number greater than zero.")
+    try:
+        valid = math.isfinite(interval) and interval > 0
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise MergeError(f"{description} must be a finite number greater than zero.")
+
+
+def _validate_fade(duration: float, description: str) -> None:
+    if not isinstance(duration, (int, float)) or isinstance(duration, bool):
+        raise MergeError(
+            f"{description} must be a finite number greater than or equal to zero."
+        )
+    try:
+        valid = math.isfinite(duration) and duration >= 0
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise MergeError(
+            f"{description} must be a finite number greater than or equal to zero."
+        )
+
+
+def build_schedule(
+    videos: Sequence[VideoInfo],
+    intervals: float | Sequence[float],
+) -> list[Segment]:
+    if len(videos) < 2:
+        raise MergeError("Provide at least two input videos.")
+    if isinstance(intervals, (int, float)):
+        per_video_intervals = [intervals] * len(videos)
+    else:
+        per_video_intervals = list(intervals)
+        if len(per_video_intervals) != len(videos):
+            raise MergeError("Provide one interval for each input video.")
+    for interval in per_video_intervals:
+        _validate_interval(interval, "Each interval")
+
+    try:
+        segment_counts = [
+            math.ceil(video.duration / interval)
+            for video, interval in zip(videos, per_video_intervals)
+        ]
+    except OverflowError as exc:
+        raise MergeError(
+            f"The interval creates too many sections (maximum {MAX_SEGMENTS}); "
+            "increase the interval."
+        ) from exc
+    segment_count = sum(segment_counts)
+    if segment_count > MAX_SEGMENTS:
+        raise MergeError(
+            f"The interval creates too many sections (maximum {MAX_SEGMENTS}); "
+            "increase the interval."
+        )
+
+    segments: list[Segment] = []
+    round_count = max(segment_counts)
+    for round_index in range(round_count):
+        for source_index, (video, interval, count) in enumerate(
+            zip(videos, per_video_intervals, segment_counts)
+        ):
+            if round_index >= count:
+                continue
+            start = round_index * interval
+            if start < video.duration:
+                segments.append(
+                    Segment(
+                        source_index=source_index,
+                        start=start,
+                        duration=min(interval, video.duration - start),
+                    )
+                )
+    return segments
+
+
+def _timestamp(value: float) -> str:
+    return f"{value:.9f}"
+
+
+def _filter_graph(
+    videos: Sequence[VideoInfo],
+    segments: Sequence[Segment],
+    width: int,
+    height: int,
+    *,
+    audio_track_index: int | None = None,
+    audio_mode: AudioMode = AudioMode.MIX,
+    total_duration: float | None = None,
+    include_audio: bool = True,
+    audio_volume: float = 1.0,
+    fade_in: float = 0.0,
+    fade_out: float = 0.0,
+) -> str:
+    filters: list[str] = []
+    concat_inputs: list[str] = []
+    for segment_index, segment in enumerate(segments):
+        source = videos[segment.source_index]
+        start = _timestamp(segment.start)
+        duration = _timestamp(segment.duration)
+        video_label = f"v{segment_index}"
+        audio_label = f"a{segment_index}"
+        filters.append(
+            f"[{segment.source_index}:v:0]"
+            f"trim=start={start}:duration={duration},"
+            "setpts=PTS-STARTPTS,"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
+            "setsar=1,fps=30,format=yuv420p"
+            f"[{video_label}]"
+        )
+        if not include_audio:
+            pass
+        elif source.has_audio:
+            filters.append(
+                f"[{segment.source_index}:a:0]"
+                f"atrim=start={start}:duration={duration},"
+                "asetpts=PTS-STARTPTS,"
+                "aresample=48000,"
+                "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"apad,atrim=duration={duration},asetpts=PTS-STARTPTS"
+                f"[{audio_label}]"
+            )
+        else:
+            filters.append(
+                "anullsrc=r=48000:cl=stereo,"
+                f"atrim=duration={duration},asetpts=PTS-STARTPTS"
+                f"[{audio_label}]"
+            )
+        concat_inputs.append(f"[{video_label}]")
+        if include_audio:
+            concat_inputs.append(f"[{audio_label}]")
+
+    if include_audio:
+        filters.append(
+            f"{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a=1"
+            "[joinedv][basea]"
+        )
+    else:
+        filters.append(
+            f"{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a=0[joinedv]"
+        )
+
+    video_label = "joinedv"
+    if total_duration is None:
+        total_duration = sum(segment.duration for segment in segments)
+    if fade_in > 0:
+        filters.append(
+            f"[{video_label}]fade=t=in:st=0:d="
+            f"{_timestamp(min(fade_in, total_duration))}[vfadein]"
+        )
+        video_label = "vfadein"
+    if fade_out > 0:
+        filters.append(
+            f"[{video_label}]fade=t=out:st="
+            f"{_timestamp(max(0, total_duration - fade_out))}:d="
+            f"{_timestamp(min(fade_out, total_duration))}[vfadeout]"
+        )
+        video_label = "vfadeout"
+    if video_label == "joinedv":
+        filters.append("[joinedv]null[outv]")
+    else:
+        filters.append(f"[{video_label}]null[outv]")
+
+    audio_label = "basea"
+    if include_audio and audio_track_index is not None:
+        filters.append(
+            f"[{audio_track_index}:a:0]"
+            "aresample=48000,"
+            "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=duration={_timestamp(total_duration)},"
+            "asetpts=PTS-STARTPTS[track]"
+        )
+        if audio_mode is AudioMode.MIX:
+            filters.append(
+                "[basea][track]amix=inputs=2:duration=first:"
+                "dropout_transition=0[mixeda]"
+            )
+        else:
+            filters.append("[basea]anullsink")
+            filters.append("[track]anull[mixeda]")
+        audio_label = "mixeda"
+    if include_audio:
+        if audio_volume != 1:
+            filters.append(
+                f"[{audio_label}]volume={audio_volume}:precision=float[avolume]"
+            )
+            audio_label = "avolume"
+        if fade_in > 0:
+            filters.append(
+                f"[{audio_label}]afade=t=in:st=0:d="
+                f"{_timestamp(min(fade_in, total_duration))}[afadein]"
+            )
+            audio_label = "afadein"
+        if fade_out > 0:
+            filters.append(
+                f"[{audio_label}]afade=t=out:st="
+                f"{_timestamp(max(0, total_duration - fade_out))}:d="
+                f"{_timestamp(min(fade_out, total_duration))}[afadeout]"
+            )
+            audio_label = "afadeout"
+        filters.append(f"[{audio_label}]anull[outa]")
+    return ";\n".join(filters)
+
+
+class VideoMerger:
+    """Coordinates video validation, scheduling, and FFmpeg encoding."""
+
+    def __init__(self, options: MergeOptions) -> None:
+        self.options = options
+
+    def merge(
+        self,
+        inputs: Sequence[Path],
+        output: Path,
+        *,
+        progress_callback: ProgressCallback | None = None,
+    ) -> None:
+        if len(inputs) < 2:
+            raise MergeError("Provide at least two input videos.")
+
+        resolved_inputs = [Path(path).expanduser().resolve() for path in inputs]
+        output = Path(output).expanduser().resolve()
+        if any(_same_path(path, output) for path in resolved_inputs):
+            raise MergeError("The output path must be different from every input path.")
+        for path in resolved_inputs:
+            if not path.is_file():
+                raise MergeError(f"Input file does not exist or is not a file: '{path}'.")
+        audio_track = self.options.audio_track or self.options.audio_from_video
+        if self.options.no_audio and audio_track is not None:
+            raise MergeError("Audio sources cannot be used together with no-audio mode.")
+        if audio_track is not None and not audio_track.is_file():
+            raise MergeError(f"Audio track does not exist or is not a file: '{audio_track}'.")
+        if (
+            self.options.audio_from_video is not None
+            and self.options.audio_from_video not in resolved_inputs
+        ):
+            raise MergeError(
+                f"Audio source video must also be listed as an input: "
+                f"'{self.options.audio_from_video}'."
+            )
+        if not output.suffix:
+            raise MergeError("The output path must include a file extension.")
+        if not output.parent.is_dir():
+            raise MergeError(f"Output directory does not exist: '{output.parent}'.")
+        if output.exists() and not self.options.overwrite:
+            raise MergeError(
+                f"Output already exists: '{output}'. Use --overwrite to replace it."
+            )
+        if shutil.which(self.options.ffmpeg) is None:
+            raise MergeError(f"FFmpeg executable not found: '{self.options.ffmpeg}'.")
+        if shutil.which(self.options.ffprobe) is None:
+            raise MergeError(f"ffprobe executable not found: '{self.options.ffprobe}'.")
+        if audio_track is not None:
+            try:
+                probe_audio(audio_track, self.options.ffprobe)
+            except MediaError as exc:
+                raise MergeError(str(exc)) from exc
+
+        input_paths = set(resolved_inputs)
+        unmatched_paths = set(self.options.file_intervals) - input_paths
+        if unmatched_paths:
+            unmatched = ", ".join(str(path) for path in sorted(unmatched_paths))
+            raise MergeError(f"Interval specified for input not provided: {unmatched}.")
+        per_video_intervals = [
+            self.options.file_intervals.get(path, self.options.default_interval)
+            for path in resolved_inputs
+        ]
+
+        try:
+            videos = [
+                probe_video(path, self.options.ffprobe) for path in resolved_inputs
+            ]
+        except MediaError as exc:
+            raise MergeError(str(exc)) from exc
+        segments = build_schedule(videos, per_video_intervals)
+        total_duration = sum(segment.duration for segment in segments)
+        width = max(2, videos[0].width - videos[0].width % 2)
+        height = max(2, videos[0].height - videos[0].height % 2)
+        audio_track_index = (
+            len(resolved_inputs)
+            if audio_track is not None and not self.options.no_audio
+            else None
+        )
+        include_audio = not self.options.no_audio
+        filter_graph = _filter_graph(
+            videos,
+            segments,
+            width,
+            height,
+            audio_track_index=audio_track_index,
+            audio_mode=self.options.audio_mode,
+            total_duration=total_duration,
+            include_audio=include_audio,
+            audio_volume=self.options.audio_volume,
+            fade_in=self.options.fade_in,
+            fade_out=self.options.fade_out,
+        )
+
+        temporary_output: Path | None = None
+        filter_path: Path | None = None
+        try:
+            output_fd, temporary_name = tempfile.mkstemp(
+                prefix=f".{output.stem}.",
+                suffix=f".partial{output.suffix}",
+                dir=output.parent,
+            )
+            os.close(output_fd)
+            temporary_output = Path(temporary_name)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".txt",
+                prefix="video-merger-",
+                dir=output.parent,
+                delete=False,
+            ) as filter_file:
+                filter_file.write(filter_graph)
+                filter_path = Path(filter_file.name)
+
+            command = [
+                self.options.ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "warning",
+                "-y",
+            ]
+            for path in resolved_inputs:
+                command.extend(["-i", str(path)])
+            if audio_track is not None and include_audio:
+                command.extend(["-stream_loop", "-1", "-i", str(audio_track)])
+            command.extend(["-filter_complex_script", str(filter_path), "-map", "[outv]"])
+            if include_audio:
+                command.extend(["-map", "[outa]"])
+            command.extend(
+                ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+            )
+            if include_audio:
+                command.extend(["-c:a", "aac", "-b:a", "192k"])
+            if output.suffix.lower() in {
+                ".mp4",
+                ".m4v",
+                ".mov",
+                ".3gp",
+                ".3g2",
+                ".mj2",
+            }:
+                command.extend(["-movflags", "+faststart"])
+            command.append(str(temporary_output))
+            _run_ffmpeg(
+                command,
+                total_duration,
+                progress_callback,
+            )
+            if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
+                raise MergeError("FFmpeg completed without creating a valid output file.")
+
+            if self.options.overwrite:
+                os.replace(temporary_output, output)
+            else:
+                os.link(temporary_output, output)
+                temporary_output.unlink()
+        except OSError as exc:
+            raise MergeError(f"Could not create output '{output}': {exc}") from exc
+        finally:
+            if filter_path is not None:
+                filter_path.unlink(missing_ok=True)
+            if temporary_output is not None:
+                temporary_output.unlink(missing_ok=True)
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    return os.path.normcase(str(first.resolve())) == os.path.normcase(
+        str(second.resolve())
+    )
+
+
+def _run_ffmpeg(
+    command: list[str],
+    total_duration: float,
+    progress_callback: ProgressCallback | None,
+) -> None:
+    try:
+        process = subprocess.Popen(
+            [*command, "-progress", "pipe:1", "-nostats"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+    except OSError as exc:
+        raise MergeError(f"Could not start FFmpeg: {exc}") from exc
+
+    if process.stdout is None or process.stderr is None:
+        process.kill()
+        raise MergeError("Could not read FFmpeg progress.")
+
+    error_lines: deque[str] = deque(maxlen=50)
+
+    def collect_errors() -> None:
+        for line in process.stderr:
+            line = line.strip()
+            if line:
+                error_lines.append(line)
+
+    stderr_thread = threading.Thread(target=collect_errors, daemon=True)
+    stderr_thread.start()
+
+    try:
+        if progress_callback is not None:
+            progress_callback(0.0, total_duration, "")
+        progress_values: dict[str, str] = {}
+        for line in process.stdout:
+            key, separator, value = line.strip().partition("=")
+            if not separator:
+                continue
+            progress_values[key] = value
+            if key != "progress":
+                continue
+
+            if value == "end":
+                current_time = total_duration
+            else:
+                try:
+                    current_time = int(
+                        progress_values.get(
+                            "out_time_us", progress_values.get("out_time_ms", "0")
+                        )
+                    ) / 1_000_000
+                except ValueError:
+                    current_time = 0.0
+            speed = progress_values.get("speed", "").strip()
+            if progress_callback is not None:
+                progress_callback(
+                    min(max(current_time, 0.0), total_duration),
+                    total_duration,
+                    speed,
+                )
+            progress_values.clear()
+
+        return_code = process.wait()
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        raise
+    finally:
+        stderr_thread.join()
+
+    if return_code:
+        detail = "\n".join(error_lines) or "FFmpeg returned an error."
+        raise MergeError(f"FFmpeg could not create the output: {detail}")
+
+
+def merge_videos(
+    inputs: Sequence[Path],
+    output: Path,
+    interval: float,
+    *,
+    overwrite: bool = False,
+    ffmpeg: str = "ffmpeg",
+    ffprobe: str = "ffprobe",
+    progress_callback: ProgressCallback | None = None,
+    file_intervals: Mapping[Path, float] | None = None,
+    audio_track: Path | None = None,
+    audio_from_video: Path | None = None,
+    audio_mode: AudioMode = AudioMode.MIX,
+    audio_volume: float = 1.0,
+    no_audio: bool = False,
+    fade_in: float = 0.0,
+    fade_out: float = 0.0,
+) -> None:
+    options = MergeOptions(
+        default_interval=interval,
+        file_intervals=file_intervals or {},
+        audio_track=audio_track,
+        audio_from_video=audio_from_video,
+        audio_mode=audio_mode,
+        audio_volume=audio_volume,
+        no_audio=no_audio,
+        fade_in=fade_in,
+        fade_out=fade_out,
+        overwrite=overwrite,
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+    )
+    VideoMerger(options).merge(
+        inputs,
+        output,
+        progress_callback=progress_callback,
+    )

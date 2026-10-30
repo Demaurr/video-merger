@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-merger"
+version = "0.1.0"
+description = "A simple CLI for interleaving sections of multiple videos."
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+video-merger = "video_merger.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["video_merger*"]

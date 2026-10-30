@@ -1,0 +1,682 @@
+from __future__ import annotations
+
+import math
+import re
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from video_merger.media import VideoInfo, probe_video
+from video_merger.merge import (
+    AudioMode,
+    MergeError,
+    MergeOptions,
+    Segment,
+    VideoMerger,
+    _filter_graph,
+    build_schedule,
+    merge_videos,
+)
+
+
+def video(path: str, duration: float, has_audio: bool = True) -> VideoInfo:
+    return VideoInfo(Path(path), duration, 640, 360, has_audio)
+
+
+class BuildScheduleTests(unittest.TestCase):
+    def test_round_robins_partial_sections_and_skips_finished_inputs(self) -> None:
+        schedule = build_schedule(
+            [video("first.mp4", 5), video("second.mp4", 3.5), video("third.mp4", 1)],
+            2,
+        )
+
+        self.assertEqual(
+            schedule,
+            [
+                Segment(0, 0, 2),
+                Segment(1, 0, 2),
+                Segment(2, 0, 1),
+                Segment(0, 2, 2),
+                Segment(1, 2, 1.5),
+                Segment(0, 4, 1),
+            ],
+        )
+
+    def test_rejects_invalid_interval_or_too_few_inputs(self) -> None:
+        with self.assertRaisesRegex(MergeError, "greater than zero"):
+            build_schedule([video("a", 1), video("b", 1)], 0)
+        with self.assertRaisesRegex(MergeError, "at least two"):
+            build_schedule([video("a", 1)], 1)
+        with self.assertRaisesRegex(MergeError, "finite"):
+            build_schedule([video("a", 1), video("b", 1)], math.inf)
+
+    def test_supports_a_different_interval_for_each_input(self) -> None:
+        schedule = build_schedule(
+            [video("first.mp4", 2.5), video("second.mp4", 2.5)],
+            [1, 0.75],
+        )
+
+        self.assertEqual(
+            schedule,
+            [
+                Segment(0, 0, 1),
+                Segment(1, 0, 0.75),
+                Segment(0, 1, 1),
+                Segment(1, 0.75, 0.75),
+                Segment(0, 2, 0.5),
+                Segment(1, 1.5, 0.75),
+                Segment(1, 2.25, 0.25),
+            ],
+        )
+
+    def test_each_input_can_use_the_default_interval(self) -> None:
+        videos = [video("first.mp4", 2.5), video("second.mp4", 1.5)]
+
+        self.assertEqual(build_schedule(videos, 1), build_schedule(videos, [1, 1]))
+
+    def test_rejects_missing_or_invalid_per_input_intervals(self) -> None:
+        videos = [video("first.mp4", 1), video("second.mp4", 1)]
+        with self.assertRaisesRegex(MergeError, "one interval for each"):
+            build_schedule(videos, [1])
+        with self.assertRaisesRegex(MergeError, "greater than zero"):
+            build_schedule(videos, [1, 0])
+
+    def test_audio_track_graph_mixes_or_replaces_audio(self) -> None:
+        videos = [video("first.mp4", 1), video("second.mp4", 1)]
+        segments = build_schedule(videos, 1)
+
+        mixed = _filter_graph(
+            videos,
+            segments,
+            640,
+            360,
+            audio_track_index=2,
+            total_duration=2,
+        )
+        replaced = _filter_graph(
+            videos,
+            segments,
+            640,
+            360,
+            audio_track_index=2,
+            audio_mode=AudioMode.REPLACE,
+            total_duration=2,
+        )
+
+        self.assertIn("[basea][track]amix=inputs=2", mixed)
+        self.assertIn("[track]anull[mixeda]", replaced)
+        self.assertIn("atrim=duration=2.000000000", mixed)
+
+    def test_audio_filter_graph_applies_volume_with_or_without_track(self) -> None:
+        videos = [video("first.mp4", 1), video("second.mp4", 1)]
+        segments = build_schedule(videos, 1)
+        clip_audio_graph = _filter_graph(
+            videos,
+            segments,
+            640,
+            360,
+            audio_volume=0.5,
+        )
+        selected_track_graph = _filter_graph(
+            videos,
+            segments,
+            640,
+            360,
+            audio_track_index=2,
+            audio_mode=AudioMode.REPLACE,
+            total_duration=2,
+            audio_volume=0.5,
+        )
+
+        self.assertIn("[basea]volume=0.5:precision=float[avolume]", clip_audio_graph)
+        self.assertIn("[mixeda]volume=0.5:precision=float[avolume]", selected_track_graph)
+
+    def test_no_audio_filter_graph_only_concatenates_video(self) -> None:
+        graph = _filter_graph(
+            [video("first.mp4", 1), video("second.mp4", 1)],
+            build_schedule(
+                [video("first.mp4", 1), video("second.mp4", 1)],
+                1,
+            ),
+            640,
+            360,
+            include_audio=False,
+        )
+
+        self.assertIn("concat=n=2:v=1:a=0[joinedv]", graph)
+        self.assertNotIn(":a:0", graph)
+
+    def test_fade_graph_applies_video_and_audio_fades_to_output(self) -> None:
+        videos = [video("first.mp4", 2), video("second.mp4", 2)]
+        graph = _filter_graph(
+            videos,
+            build_schedule(videos, 2),
+            640,
+            360,
+            total_duration=4,
+            fade_in=1.5,
+            fade_out=2,
+        )
+
+        self.assertIn("fade=t=in:st=0:d=1.500000000", graph)
+        self.assertIn("fade=t=out:st=2.000000000:d=2.000000000", graph)
+        self.assertIn("afade=t=in:st=0:d=1.500000000", graph)
+        self.assertIn("afade=t=out:st=2.000000000:d=2.000000000", graph)
+
+
+class MergeValidationTests(unittest.TestCase):
+    def test_rejects_output_matching_an_input(self) -> None:
+        with self.assertRaisesRegex(MergeError, "different from every input"):
+            merge_videos(
+                [Path("first.mp4"), Path("second.mp4")],
+                Path("first.mp4"),
+                1,
+            )
+
+    def test_does_not_replace_existing_output_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.mp4"
+            second = root / "second.mp4"
+            output = root / "existing.mp4"
+            first.touch()
+            second.touch()
+            output.touch()
+            with patch("video_merger.merge.shutil.which", return_value="ffmpeg"):
+                with self.assertRaisesRegex(MergeError, "already exists"):
+                    merge_videos([first, second], output, 1)
+
+    def test_rejects_an_unreasonably_large_schedule(self) -> None:
+        with self.assertRaisesRegex(MergeError, "too many sections"):
+            build_schedule(
+                [video("first.mp4", 100), video("second.mp4", 100)],
+                0.001,
+            )
+
+    def test_rejects_an_interval_override_for_an_unprovided_input(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.mp4"
+            second = root / "second.mp4"
+            unused = root / "unused.mp4"
+            output = root / "merged.mp4"
+            first.touch()
+            second.touch()
+            with patch("video_merger.merge.shutil.which", return_value="ffmpeg"):
+                with self.assertRaisesRegex(MergeError, "input not provided"):
+                    VideoMerger(
+                        MergeOptions(1, file_intervals={unused: 0.5})
+                    ).merge([first, second], output)
+
+    def test_replace_is_the_default_audio_mode(self) -> None:
+        self.assertEqual(MergeOptions().audio_mode, AudioMode.REPLACE)
+
+    def test_accepts_audio_volume_range_from_zero_to_two(self) -> None:
+        self.assertEqual(MergeOptions(audio_volume=0).audio_volume, 0)
+        self.assertEqual(MergeOptions(audio_volume=2).audio_volume, 2)
+
+    def test_rejects_audio_volume_outside_multiplier_range(self) -> None:
+        with self.assertRaisesRegex(MergeError, "between 0 and 2"):
+            MergeOptions(audio_volume=2.1)
+
+    def test_rejects_negative_fade_duration(self) -> None:
+        with self.assertRaisesRegex(MergeError, "Fade-in duration"):
+            MergeOptions(fade_in=-0.1)
+
+    def test_rejects_nonfinite_fade_duration(self) -> None:
+        with self.assertRaisesRegex(MergeError, "Fade-out duration"):
+            MergeOptions(fade_out=math.inf)
+
+
+class MergeIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "FFmpeg and ffprobe are required for integration tests",
+    )
+    def test_merges_different_lengths_and_audio_presence(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            silent_video = root / "silent.mp4"
+            video_with_audio = root / "with-audio.mov"
+            output = root / "merged.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=red:s=64x48:r=30:d=1.2",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-an",
+                    str(silent_video),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=80x60:rate=24:duration=0.7",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=880:duration=0.7",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                    str(video_with_audio),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "video_merger",
+                    "--interval",
+                    "0.4",
+                    "--file-interval",
+                    f"{silent_video}=0.3",
+                    "--output",
+                    str(output),
+                    str(silent_video),
+                    str(video_with_audio),
+                ],
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Preparing to merge 2 videos", result.stderr)
+            self.assertIn("Progress:", result.stderr)
+            self.assertGreaterEqual(result.stderr.count("Progress:"), 2)
+            self.assertIn("speed", result.stderr)
+
+            merged = probe_video(output)
+            self.assertTrue(merged.has_audio)
+            self.assertEqual((merged.width, merged.height), (64, 48))
+            self.assertAlmostEqual(merged.duration, 1.9, delta=0.15)
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "FFmpeg and ffprobe are required for integration tests",
+    )
+    def test_no_audio_option_creates_output_without_audio_stream(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.mp4"
+            second = root / "second.mp4"
+            output = root / "silent-output.mp4"
+            for path, color in ((first, "red"), (second, "blue")):
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c={color}:s=64x48:r=30:d=0.5",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=440:duration=0.5",
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-shortest",
+                        str(path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "video_merger",
+                    "--interval",
+                    "0.25",
+                    "--no-audio",
+                    "--output",
+                    str(output),
+                    str(first),
+                    str(second),
+                ],
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            probe = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type",
+                    "-of",
+                    "json",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            stream_types = [
+                stream["codec_type"] for stream in json.loads(probe.stdout)["streams"]
+            ]
+            self.assertEqual(stream_types, ["video"])
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "FFmpeg and ffprobe are required for integration tests",
+    )
+    def test_fades_generated_video_and_audio_at_both_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.mp4"
+            second = root / "second.mp4"
+            output = root / "faded-output.mp4"
+            for path, color in ((first, "white"), (second, "white")):
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c={color}:s=64x48:r=30:d=1",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "sine=frequency=440:duration=1",
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-shortest",
+                        str(path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "video_merger",
+                    "--interval",
+                    "1",
+                    "--fade-in",
+                    "0.5",
+                    "--fade-out",
+                    "0.5",
+                    "--output",
+                    str(output),
+                    str(first),
+                    str(second),
+                ],
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            def sample_luma(timestamp: str) -> int:
+                frame = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        timestamp,
+                        "-i",
+                        str(output),
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=1:1:flags=area,format=gray",
+                        "-f",
+                        "rawvideo",
+                        "-",
+                    ],
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(len(frame.stdout), 1)
+                return frame.stdout[0]
+
+            beginning_luma = sample_luma("0.1")
+            middle_luma = sample_luma("1")
+            ending_luma = sample_luma("1.9")
+            self.assertLess(beginning_luma, middle_luma)
+            self.assertLess(ending_luma, middle_luma)
+
+            def sample_audio_level(timestamp: str) -> float:
+                audio = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-nostats",
+                        "-ss",
+                        timestamp,
+                        "-t",
+                        "0.1",
+                        "-i",
+                        str(output),
+                        "-vn",
+                        "-af",
+                        "volumedetect",
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                match = re.search(
+                    r"mean_volume:\s*(-?\d+(?:\.\d+)?) dB",
+                    audio.stderr,
+                )
+                if match is None:
+                    self.fail(audio.stderr)
+                return float(match.group(1))
+
+            beginning_audio = sample_audio_level("0.1")
+            middle_audio = sample_audio_level("0.9")
+            ending_audio = sample_audio_level("1.9")
+            self.assertGreater(middle_audio, beginning_audio + 5)
+            self.assertGreater(middle_audio, ending_audio + 5)
+
+            merged = probe_video(output)
+            self.assertTrue(merged.has_audio)
+            self.assertAlmostEqual(merged.duration, 2, delta=0.15)
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "FFmpeg and ffprobe are required for integration tests",
+    )
+    def test_loops_audio_from_a_video_input_across_the_merged_video(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            silent_video = root / "silent.mp4"
+            video_with_audio = root / "with-audio.mp4"
+            soundtrack = root / "short-track.wav"
+            mixed_output = root / "mixed.mp4"
+            replaced_output = root / "replaced.mp4"
+            external_output = root / "external.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=red:s=64x48:r=30:d=1.2",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-an",
+                    str(silent_video),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc=size=64x48:rate=30:duration=0.7",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=880:duration=0.7",
+                    "-c:v",
+                    "libx264",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                    str(video_with_audio),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=0.2",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(soundtrack),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
+            for output, mode, audio_source_option, audio_source in (
+                (mixed_output, "mix", "--audio-from-video", video_with_audio),
+                (replaced_output, "replace", "--audio-from-video", video_with_audio),
+                (external_output, "replace", "--audio-from", soundtrack),
+            ):
+                command = [
+                    sys.executable,
+                    "-m",
+                    "video_merger",
+                    "--interval",
+                    "0.4",
+                    "--volume",
+                    "0.5",
+                    audio_source_option,
+                    str(audio_source),
+                    "--audio-mode",
+                    mode,
+                    "--output",
+                    str(output),
+                    str(silent_video),
+                    str(video_with_audio),
+                ]
+                result = subprocess.run(
+                    command,
+                    cwd=Path(__file__).resolve().parents[1],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                merged = probe_video(output)
+                self.assertTrue(merged.has_audio)
+                self.assertAlmostEqual(merged.duration, 1.9, delta=0.15)
+                audio_probe = subprocess.run(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "stream=codec_type,duration",
+                        "-of",
+                        "json",
+                        str(output),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                audio_streams = [
+                    stream
+                    for stream in json.loads(audio_probe.stdout)["streams"]
+                    if stream["codec_type"] == "audio"
+                ]
+                self.assertEqual(len(audio_streams), 1)
+                self.assertAlmostEqual(
+                    float(audio_streams[0]["duration"]),
+                    merged.duration,
+                    delta=0.15,
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
