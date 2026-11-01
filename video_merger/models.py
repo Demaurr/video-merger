@@ -115,9 +115,10 @@ class MergeOptions:
     pip_mode: bool = False
     pip_position: tuple[int, int] | None = None
     pip_size: tuple[int, int] | None = None
+    pip_margin: int | None = None
     pip_opacity: float = 1.0
     pip_border_color: str | None = None
-    pip_border_width: int = 2
+    pip_border_width: int | None = None
     color_adjustment: ColorAdjustment = field(default_factory=ColorAdjustment)
     file_color_adjustments: Mapping[Path, Mapping[str, float]] = field(
         default_factory=dict
@@ -165,9 +166,10 @@ class MergeOptions:
         if not self.pip_mode and (
             self.pip_position is not None
             or self.pip_size is not None
+            or self.pip_margin is not None
             or self.pip_opacity != 1.0
             or self.pip_border_color is not None
-            or self.pip_border_width != 2
+            or self.pip_border_width is not None
         ):
             raise MergeError(
                 "Picture-in-picture options require picture-in-picture mode."
@@ -204,6 +206,15 @@ class MergeOptions:
             )
         if self.pip_size is not None:
             object.__setattr__(self, "pip_size", tuple(self.pip_size))
+        if self.pip_margin is not None and (
+            not isinstance(self.pip_margin, int)
+            or isinstance(self.pip_margin, bool)
+            or self.pip_margin < 0
+            or self.pip_margin % 2
+        ):
+            raise MergeError(
+                "Picture-in-picture margin must be a nonnegative even pixel value."
+            )
         if (
             not isinstance(self.pip_opacity, (int, float))
             or isinstance(self.pip_opacity, bool)
@@ -218,7 +229,7 @@ class MergeOptions:
             raise MergeError(
                 "Picture-in-picture border color must be a color name or hex value."
             )
-        if (
+        if self.pip_border_width is not None and (
             not isinstance(self.pip_border_width, int)
             or isinstance(self.pip_border_width, bool)
             or self.pip_border_width < 1
@@ -530,6 +541,65 @@ class MergeOptions:
             for path in input_paths
             for values in (self.file_color_adjustments.get(path, {}),)
         )
+
+    def resolved_pip_geometry(
+        self,
+        overlay_dimensions: tuple[int, int],
+        output_dimensions: tuple[int, int],
+    ) -> tuple[tuple[int, int], tuple[int, int], int]:
+        source_width, source_height = overlay_dimensions
+        output_width, output_height = output_dimensions
+        max_width, max_height = self.pip_size or (
+            max(2, (output_width // 4) // 2 * 2),
+            max(2, (output_height // 4) // 2 * 2),
+        )
+        scale = min(max_width / source_width, max_height / source_height)
+        target_width = source_width * scale
+        target_height = source_height * scale
+
+        def nearby_even_values(target: float, maximum: int) -> set[int]:
+            lower = max(2, int(target) // 2 * 2)
+            return {
+                candidate
+                for candidate in (lower - 2, lower, lower + 2, lower + 4)
+                if 2 <= candidate <= maximum
+            }
+
+        pip_width, pip_height = min(
+            (
+                (candidate_width, candidate_height)
+                for candidate_width in nearby_even_values(
+                    target_width, max_width
+                )
+                for candidate_height in nearby_even_values(
+                    target_height, max_height
+                )
+            ),
+            key=lambda dimensions: (
+                abs(
+                    (dimensions[0] / dimensions[1])
+                    / (source_width / source_height)
+                    - 1
+                ),
+                -(dimensions[0] * dimensions[1]),
+            ),
+        )
+        margin = self.pip_margin
+        if margin is None:
+            margin = max(2, ((min(pip_width, pip_height) + 39) // 40) * 2)
+        position = self.pip_position or (
+            max(0, output_width - pip_width - margin),
+            max(0, output_height - pip_height - margin),
+        )
+        x, y = position
+        if x + pip_width > output_width or y + pip_height > output_height:
+            raise MergeError(
+                "Picture-in-picture overlay must fit within the output dimensions."
+            )
+        border_width = self.pip_border_width
+        if border_width is None:
+            border_width = max(2, (min(pip_width, pip_height) // 50) // 2 * 2)
+        return (pip_width, pip_height), position, border_width
 
     def resolved_split_positions(
         self,

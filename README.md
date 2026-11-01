@@ -171,28 +171,40 @@ in split-screen mode and are ignored.
 
 Use `--pip` with exactly two videos to place the second video over the first.
 The first video is the background and determines the output duration; the
-second loops as needed. By default, the overlay is one quarter of the output
-width and height, positioned in the bottom-right with a 16-pixel margin:
+second loops as needed. By default, the overlay fits inside a box one quarter
+of the output width and height while preserving the overlay video's aspect
+ratio. It is placed in the bottom-right with a margin proportional to the
+overlay size:
 
 ```powershell
 python -m video_merger --pip `
   --pip-position 24,24 `
   --pip-size 320x180 `
+  --pip-margin 12 `
   --pip-opacity 0.8 `
   --pip-border white `
   --pip-border-width 4 `
   --output pip.mp4 background.mp4 overlay.mp4
 ```
 
-Position and size are specified in output pixels. Coordinates must be
-nonnegative even numbers, dimensions must be positive even numbers, and the
-overlay must fit within the output. Opacity ranges from 0 (transparent) to 1
-(opaque); the optional border accepts a color name or a six/eight-digit hex
-color and requires a positive even width. Use `--no-pip` to turn off a
-picture-in-picture setting loaded from a profile. Picture-in-picture cannot be
-combined with split-screen or schedule-plan options. The normal audio controls
-still apply; by default, the first video's audio is used, and the overlay's
-audio is not mixed automatically.
+Position, size, margin, and an explicitly set border width are in output
+pixels. `--pip-size WIDTHxHEIGHT` is a maximum bounding box: the actual overlay
+and its border follow the source video's aspect ratio, without letterboxing.
+Coordinates and dimensions must be nonnegative/positive even pixel values, and
+the overlay must fit within the output. If position or margin is omitted, the
+bottom-right placement and margin are derived from the rendered overlay size.
+Opacity ranges from 0 (transparent) to 1 (opaque); the optional border accepts
+a color name or a six/eight-digit hex color. By default, border thickness also
+scales with the overlay size; set `--pip-border-width` to override it.
+
+All PiP settings, including position, bounding-box size, margin, opacity,
+border color and width, are saved in reusable profiles along with global and
+per-video color adjustments. For example, save a complete PiP preset with
+`--save-profile pip-style` and reuse it with `--profile pip-style`; command-line
+settings override profile values. Use `--no-pip` to turn off PiP loaded from a
+profile. Picture-in-picture cannot be combined with split-screen or schedule
+plan options. The normal audio controls still apply; by default, the first
+video's audio is used, and the overlay's audio is not mixed automatically.
 
 Adjust brightness, contrast, saturation, gamma, and hue globally with
 `--brightness`, `--contrast`, `--saturation`, `--gamma`, and `--hue`.

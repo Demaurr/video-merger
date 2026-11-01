@@ -299,7 +299,10 @@ class BuildScheduleTests(unittest.TestCase):
         self.assertIn("eq=brightness=0:contrast=1.5:saturation=0.8:gamma=1", graph)
 
     def test_pip_filter_graph_builds_overlay_position_size_opacity_and_border(self) -> None:
-        videos = [video("background.mp4", 4), video("overlay.mp4", 2)]
+        videos = [
+            video("background.mp4", 4),
+            VideoInfo(Path("overlay.mp4"), 2, 360, 640, True),
+        ]
         graph = _filter_graph(
             videos,
             [],
@@ -323,13 +326,30 @@ class BuildScheduleTests(unittest.TestCase):
         self.assertIn("[0:v:0]setpts=(PTS-STARTPTS)/1", graph)
         self.assertIn("[1:v:0]setpts=(PTS-STARTPTS)/2", graph)
         self.assertIn(
-            "scale=160:90:force_original_aspect_ratio=decrease",
+            "scale=50:88",
             graph,
         )
         self.assertIn("colorchannelmixer=aa=0.5", graph)
         self.assertIn("overlay=x=20:y=10:eof_action=repeat:shortest=1", graph)
-        self.assertIn("drawbox=x=20:y=10:w=160:h=90:color=white:t=4", graph)
+        self.assertIn("drawbox=x=20:y=10:w=50:h=88:color=white:t=4", graph)
         self.assertNotIn("[outa]", graph)
+
+    def test_pip_geometry_preserves_overlay_aspect_and_scales_defaults(self) -> None:
+        portrait = MergeOptions(pip_mode=True)
+        geometry = portrait.resolved_pip_geometry((360, 640), (640, 360))
+
+        self.assertEqual(geometry, ((50, 88), (586, 268), 2))
+
+        customized = MergeOptions(
+            pip_mode=True,
+            pip_size=(160, 90),
+            pip_margin=12,
+            pip_border_width=6,
+        )
+        self.assertEqual(
+            customized.resolved_pip_geometry((360, 640), (640, 360)),
+            ((50, 88), (578, 260), 6),
+        )
 
     def test_split_selected_audio_replaces_mix_of_input_audio(self) -> None:
         videos = [video("first.mp4", 2), video("second.mp4", 1)]
@@ -796,6 +816,8 @@ class MergeValidationTests(unittest.TestCase):
             {"pip_mode": True, "split_screen": True},
             {"pip_mode": True, "pip_position": (1, 0)},
             {"pip_mode": True, "pip_size": (100, 91)},
+            {"pip_mode": True, "pip_margin": -2},
+            {"pip_mode": True, "pip_margin": 3},
             {"pip_mode": True, "pip_opacity": 1.1},
             {"pip_mode": True, "pip_border_color": "bad color!"},
             {"pip_mode": True, "pip_border_width": 0},
@@ -938,7 +960,7 @@ class MergeIntegrationTests(unittest.TestCase):
             output = root / "pip.mp4"
             for path, color, dimensions, duration in (
                 (background, "red", "128x96", "0.8"),
-                (overlay, "blue", "128x96", "0.25"),
+                (overlay, "blue", "64x128", "0.25"),
             ):
                 subprocess.run(
                     [
@@ -1004,6 +1026,32 @@ class MergeIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(len(border_pixel.stdout), 3)
             self.assertTrue(all(channel > 180 for channel in border_pixel.stdout))
+
+            right_border_pixel = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    "0.3",
+                    "-i",
+                    str(output),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "crop=2:2:26:20,scale=1:1,format=rgb24",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(len(right_border_pixel.stdout), 3)
+            self.assertTrue(
+                all(channel > 180 for channel in right_border_pixel.stdout)
+            )
 
 
     @unittest.skipUnless(

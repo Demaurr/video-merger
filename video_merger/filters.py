@@ -9,6 +9,7 @@ from video_merger.models import (
     ColorAdjustment,
     FitMode,
     MergeError,
+    MergeOptions,
     Segment,
 )
 
@@ -74,9 +75,10 @@ def _filter_graph(
     pip_mode: bool = False,
     pip_size: tuple[int, int] | None = None,
     pip_position: tuple[int, int] | None = None,
+    pip_margin: int | None = None,
     pip_opacity: float = 1.0,
     pip_border_color: str | None = None,
-    pip_border_width: int = 2,
+    pip_border_width: int | None = None,
     color_adjustments: Sequence[ColorAdjustment] | None = None,
 ) -> str:
     try:
@@ -108,6 +110,7 @@ def _filter_graph(
             audio_delay=audio_delay,
             pip_size=pip_size,
             pip_position=pip_position,
+            pip_margin=pip_margin,
             pip_opacity=pip_opacity,
             pip_border_color=pip_border_color,
             pip_border_width=pip_border_width,
@@ -329,9 +332,10 @@ def _pip_filter_graph(
     audio_delay: float,
     pip_size: tuple[int, int] | None,
     pip_position: tuple[int, int] | None,
+    pip_margin: int | None,
     pip_opacity: float,
     pip_border_color: str | None,
-    pip_border_width: int,
+    pip_border_width: int | None,
     fit_mode: FitMode,
     color_adjustments: Sequence[ColorAdjustment],
 ) -> str:
@@ -344,18 +348,18 @@ def _pip_filter_graph(
             "Picture-in-picture mode requires settings for both input videos."
         )
     total_duration = total_duration or videos[0].duration / speeds[0]
-    overlay_width, overlay_height = pip_size or (
-        max(2, (width // 4) // 2 * 2),
-        max(2, (height // 4) // 2 * 2),
-    )
-    x, y = pip_position or (
-        max(0, width - overlay_width - 16),
-        max(0, height - overlay_height - 16),
-    )
-    if x + overlay_width > width or y + overlay_height > height:
-        raise MergeError(
-            "Picture-in-picture overlay must fit within the output dimensions."
+    (overlay_width, overlay_height), (x, y), effective_border_width = (
+        MergeOptions(
+            pip_mode=True,
+            pip_size=pip_size,
+            pip_position=pip_position,
+            pip_margin=pip_margin,
+            pip_border_width=pip_border_width,
+        ).resolved_pip_geometry(
+            (videos[1].width, videos[1].height),
+            (width, height),
         )
+    )
     filters: list[str] = []
     if fit_mode is FitMode.CROP:
         background_fit = (
@@ -377,10 +381,7 @@ def _pip_filter_graph(
     filters.append(
         f"[1:v:0]setpts=(PTS-STARTPTS)/{speeds[1]:.12g},"
         f"{_color_filters(color_adjustments[1])}"
-        f"scale={overlay_width}:{overlay_height}:"
-        "force_original_aspect_ratio=decrease,"
-        f"pad={overlay_width}:{overlay_height}:(ow-iw)/2:(oh-ih)/2:"
-        "color=black@0,setsar=1,fps=30,format=rgba,"
+        f"scale={overlay_width}:{overlay_height},setsar=1,fps=30,format=rgba,"
         f"colorchannelmixer=aa={pip_opacity:.12g}[overlay]"
     )
     filters.append(
@@ -392,7 +393,7 @@ def _pip_filter_graph(
         filters.append(
             f"[{video_label}]drawbox=x={x}:y={y}:w={overlay_width}:"
             f"h={overlay_height}:color={pip_border_color}:"
-            f"t={pip_border_width}[bordered]"
+            f"t={effective_border_width}[bordered]"
         )
         video_label = "bordered"
     if fade_in > 0:

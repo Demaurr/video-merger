@@ -221,18 +221,10 @@ class VideoMerger:
                 split_grid,
             )
         if self.options.pip_mode:
-            pip_width, pip_height = self.options.pip_size or (
-                max(2, (width // 4) // 2 * 2),
-                max(2, (height // 4) // 2 * 2),
+            self.options.resolved_pip_geometry(
+                (videos[1].width, videos[1].height),
+                (width, height),
             )
-            pip_x, pip_y = self.options.pip_position or (
-                max(0, width - pip_width - 16),
-                max(0, height - pip_height - 16),
-            )
-            if pip_x + pip_width > width or pip_y + pip_height > height:
-                raise MergeError(
-                    "Picture-in-picture overlay must fit within the output dimensions."
-                )
         audio_track_index = (
             len(resolved_inputs)
             if audio_track is not None and not self.options.no_audio
@@ -268,6 +260,7 @@ class VideoMerger:
             pip_mode=self.options.pip_mode,
             pip_size=self.options.pip_size,
             pip_position=self.options.pip_position,
+            pip_margin=self.options.pip_margin,
             pip_opacity=self.options.pip_opacity,
             pip_border_color=self.options.pip_border_color,
             pip_border_width=self.options.pip_border_width,

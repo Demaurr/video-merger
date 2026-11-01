@@ -243,6 +243,20 @@ def _pip_size(value: str) -> tuple[int, int]:
         ) from exc
 
 
+def _pip_margin(value: str) -> int:
+    try:
+        margin = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "picture-in-picture margin must be a nonnegative even number of pixels"
+        ) from exc
+    if margin < 0 or margin % 2:
+        raise argparse.ArgumentTypeError(
+            "picture-in-picture margin must be a nonnegative even number of pixels"
+        )
+    return margin
+
+
 def _pip_opacity(value: str) -> float:
     try:
         opacity = float(value)
@@ -584,7 +598,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=_pip_size,
         default=None,
         metavar="WIDTHxHEIGHT",
-        help="set picture-in-picture overlay dimensions (default: one quarter of output)",
+        help="set the maximum picture-in-picture dimensions while preserving aspect ratio",
+    )
+    parser.add_argument(
+        "--pip-margin",
+        type=_pip_margin,
+        default=None,
+        metavar="PIXELS",
+        help="set the bottom/right margin (default: proportional to overlay size)",
     )
     parser.add_argument(
         "--pip-opacity",
@@ -602,9 +623,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pip-border-width",
         type=int,
-        default=2,
+        default=None,
         metavar="PIXELS",
-        help="picture-in-picture border width in positive even pixels (default: 2)",
+        help="picture-in-picture border width in positive even pixels (default: proportional to overlay size)",
     )
     parser.add_argument(
         "--brightness",
@@ -1093,6 +1114,7 @@ def _merge_options(
         pip_mode=args.pip_mode,
         pip_position=args.pip_position,
         pip_size=args.pip_size,
+        pip_margin=args.pip_margin,
         pip_opacity=args.pip_opacity,
         pip_border_color=args.pip_border,
         pip_border_width=args.pip_border_width,
@@ -1858,9 +1880,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "--no-pip" in argument_values and not args.pip_mode:
         args.pip_position = None
         args.pip_size = None
+        args.pip_margin = None
         args.pip_opacity = 1.0
         args.pip_border = None
-        args.pip_border_width = 2
+        args.pip_border_width = None
     if args.split_screen and "fit" not in profile_defaults:
         fit_action = next(
             action for action in parser._actions if action.dest == "fit"

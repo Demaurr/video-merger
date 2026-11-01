@@ -22,6 +22,7 @@ from video_merger.cli import (
     _split_position,
     _merge_options,
     _nonnegative_seconds,
+    _pip_margin,
     _pip_opacity,
     _pip_position,
     _pip_size,
@@ -41,7 +42,7 @@ class CliIntervalTests(unittest.TestCase):
             build_parser().parse_args(["--help"])
 
         self.assertEqual(raised.exception.code, 0)
-        self.assertIn("one quarter of output", output.getvalue())
+        self.assertIn("preserving aspect ratio", output.getvalue())
 
     def test_default_interval_is_used_when_no_file_overrides_are_given(self) -> None:
         args = build_parser().parse_args(["first.mp4", "second.mp4"])
@@ -124,6 +125,8 @@ class CliIntervalTests(unittest.TestCase):
                 "20,10",
                 "--pip-size",
                 "160x90",
+                "--pip-margin",
+                "12",
                 "--pip-opacity",
                 "0.5",
                 "--pip-border",
@@ -149,6 +152,7 @@ class CliIntervalTests(unittest.TestCase):
         self.assertTrue(args.pip_mode)
         self.assertEqual(args.pip_position, (20, 10))
         self.assertEqual(args.pip_size, (160, 90))
+        self.assertEqual(args.pip_margin, 12)
         self.assertEqual(args.pip_opacity, 0.5)
         self.assertEqual(args.pip_border, "white")
         self.assertEqual(args.pip_border_width, 4)
@@ -162,6 +166,7 @@ class CliIntervalTests(unittest.TestCase):
         )
         self.assertEqual(_pip_position("0,0"), (0, 0))
         self.assertEqual(_pip_size("128x72"), (128, 72))
+        self.assertEqual(_pip_margin("8"), 8)
         self.assertEqual(_pip_opacity("1"), 1)
         self.assertEqual(
             _file_color("clip.mp4=brightness:0.1,hue:45"),
@@ -178,6 +183,11 @@ class CliIntervalTests(unittest.TestCase):
                 argparse.ArgumentTypeError
             ):
                 _pip_opacity(value)
+        for value in ("-2", "3", "nope"):
+            with self.subTest(margin=value), self.assertRaises(
+                argparse.ArgumentTypeError
+            ):
+                _pip_margin(value)
         for value in (
             "clip.mp4=brightness:1.1",
             "clip.mp4=unknown:1",
@@ -541,6 +551,8 @@ class CliIntervalTests(unittest.TestCase):
                         "20,10",
                         "--pip-size",
                         "160x90",
+                        "--pip-margin",
+                        "12",
                         "--pip-opacity",
                         "0.5",
                         "--pip-border",
@@ -591,6 +603,7 @@ class CliIntervalTests(unittest.TestCase):
             self.assertTrue(profile["pip_mode"])
             self.assertEqual(profile["pip_position"], "20,10")
             self.assertEqual(profile["pip_size"], "160x90")
+            self.assertEqual(profile["pip_margin"], 12)
             self.assertEqual(profile["pip_border"], "white")
             self.assertEqual(profile["pip_border_width"], 6)
             self.assertEqual(profile["brightness"], 0.1)
@@ -609,6 +622,7 @@ class CliIntervalTests(unittest.TestCase):
                 )
             )
             self.assertFalse(disabled_profile["pip_mode"])
+            self.assertIsNone(disabled_profile["pip_margin"])
 
     def test_invalid_picture_in_picture_values_cannot_be_saved_to_profile(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
