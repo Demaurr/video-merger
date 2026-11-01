@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from video_merger.media import VideoInfo, probe_video
+from video_merger.models import ColorAdjustment
 from video_merger.merge import (
     AudioMode,
     FitMode,
@@ -60,6 +61,42 @@ class BuildScheduleTests(unittest.TestCase):
         self.assertEqual(
             [segment.source_index for segment in schedule],
             [0, 0, 1, 1],
+        )
+
+    def test_round_robin_and_sequential_strategies_follow_source_order(self) -> None:
+        videos = [
+            video("first.mp4", 2),
+            video("second.mp4", 2),
+            video("third.mp4", 2),
+        ]
+
+        round_robin = build_schedule(
+            videos,
+            1,
+            strategy=InterleaveStrategy.ROUND_ROBIN,
+            source_order=(1, 2, 0),
+        )
+        sequential = build_schedule(
+            videos,
+            1,
+            strategy=InterleaveStrategy.SEQUENTIAL,
+            source_order=(1, 2, 0),
+        )
+
+        self.assertEqual(
+            [(segment.source_index, segment.start) for segment in round_robin],
+            [
+                (1, 0),
+                (2, 0),
+                (0, 0),
+                (1, 1),
+                (2, 1),
+                (0, 1),
+            ],
+        )
+        self.assertEqual(
+            [segment.source_index for segment in sequential],
+            [1, 1, 2, 2, 0, 0],
         )
 
     def test_random_strategy_randomizes_video_selection_but_uses_all_sections(
@@ -216,6 +253,215 @@ class BuildScheduleTests(unittest.TestCase):
         self.assertIn("crop=1280:720", crop_graph)
         self.assertIn("scale=1280:720,setsar=1", stretch_graph)
         self.assertNotIn("force_original_aspect_ratio", stretch_graph)
+
+    def test_split_filter_graph_mixes_audio_from_all_available_inputs(self) -> None:
+        videos = [
+            video("first.mp4", 2),
+            video("second.mp4", 1),
+            video("third.mp4", 3, has_audio=False),
+        ]
+
+        graph = _filter_graph(
+            videos,
+            [],
+            1280,
+            720,
+            split_grid=(2, 2),
+            video_speeds=[1, 2, 1],
+            total_duration=3,
+        )
+
+        self.assertIn("layout=0_0|640_0|0_360:fill=black", graph)
+        self.assertIn("[0:v:0]setpts=(PTS-STARTPTS)/1", graph)
+        self.assertIn("[1:v:0]setpts=(PTS-STARTPTS)/2", graph)
+        self.assertIn("atrim=duration=3.000000000", graph)
+        self.assertIn("[0:a:0]", graph)
+        self.assertIn("[1:a:0]", graph)
+        self.assertIn("[splitaudio0][splitaudio1]amix=inputs=2", graph)
+        self.assertNotIn("[2:a:0]", graph)
+        self.assertIn("[stacked]pad=1280:720:0:0:black[canvas]", graph)
+
+    def test_color_adjustments_are_applied_per_input(self) -> None:
+        videos = [video("first.mp4", 1), video("second.mp4", 1)]
+        graph = _filter_graph(
+            videos,
+            build_schedule(videos, 1),
+            640,
+            360,
+            color_adjustments=(
+                ColorAdjustment(brightness=0.2, hue=30),
+                ColorAdjustment(contrast=1.5, saturation=0.8),
+            ),
+        )
+
+        self.assertIn("eq=brightness=0.2:contrast=1:saturation=1:gamma=1", graph)
+        self.assertIn("hue=h=30", graph)
+        self.assertIn("eq=brightness=0:contrast=1.5:saturation=0.8:gamma=1", graph)
+
+    def test_pip_filter_graph_builds_overlay_position_size_opacity_and_border(self) -> None:
+        videos = [video("background.mp4", 4), video("overlay.mp4", 2)]
+        graph = _filter_graph(
+            videos,
+            [],
+            640,
+            360,
+            pip_mode=True,
+            pip_size=(160, 90),
+            pip_position=(20, 10),
+            pip_opacity=0.5,
+            pip_border_color="white",
+            pip_border_width=4,
+            total_duration=4,
+            include_audio=False,
+            video_speeds=(1, 2),
+            color_adjustments=(
+                ColorAdjustment(brightness=0.2),
+                ColorAdjustment(saturation=1.2),
+            ),
+        )
+
+        self.assertIn("[0:v:0]setpts=(PTS-STARTPTS)/1", graph)
+        self.assertIn("[1:v:0]setpts=(PTS-STARTPTS)/2", graph)
+        self.assertIn(
+            "scale=160:90:force_original_aspect_ratio=decrease",
+            graph,
+        )
+        self.assertIn("colorchannelmixer=aa=0.5", graph)
+        self.assertIn("overlay=x=20:y=10:eof_action=repeat:shortest=1", graph)
+        self.assertIn("drawbox=x=20:y=10:w=160:h=90:color=white:t=4", graph)
+        self.assertNotIn("[outa]", graph)
+
+    def test_split_selected_audio_replaces_mix_of_input_audio(self) -> None:
+        videos = [video("first.mp4", 2), video("second.mp4", 1)]
+
+        graph = _filter_graph(
+            videos,
+            [],
+            640,
+            360,
+            audio_track_index=2,
+            audio_mode=AudioMode.REPLACE,
+            split_grid=(2, 1),
+            video_speeds=[1, 1],
+            total_duration=2,
+        )
+
+        self.assertIn("[splitaudio0][splitaudio1]amix=inputs=2", graph)
+        self.assertIn("[basea]anullsink", graph)
+        self.assertIn("[2:a:0]", graph)
+        self.assertIn("[track]anull[mixeda]", graph)
+
+    def test_split_grid_is_automatically_selected_and_validated(self) -> None:
+        options = MergeOptions(split_screen=True)
+
+        self.assertEqual(options.resolved_split_grid(4, 1920, 1080), (2, 2))
+        self.assertEqual(options.resolved_split_grid(5, 1920, 1080), (3, 2))
+        self.assertEqual(options.resolved_split_grid(2, 1080, 1920), (1, 2))
+        with self.assertRaisesRegex(MergeError, "cannot fit 5 videos"):
+            MergeOptions(split_screen=True, split_grid=(2, 2)).resolved_split_grid(
+                5, 1920, 1080
+            )
+
+    def test_split_positions_fill_unassigned_cells_and_reject_invalid_values(
+        self,
+    ) -> None:
+        options = MergeOptions(
+            split_screen=True,
+            split_grid=(2, 2),
+            split_positions={Path("second.mp4"): (1, 1)},
+            split_gap=8,
+        )
+        self.assertEqual(
+            options.resolved_split_positions(
+                [Path("first.mp4"), Path("second.mp4"), Path("third.mp4")],
+                (2, 2),
+            ),
+            ((0, 1), (0, 0), (1, 0)),
+        )
+        with self.assertRaisesRegex(MergeError, "assigned to both"):
+            MergeOptions(
+                split_screen=True,
+                split_grid=(2, 1),
+                split_positions={
+                    Path("first.mp4"): (1, 1),
+                    Path("second.mp4"): (1, 1),
+                },
+            ).resolved_split_positions(
+                [Path("first.mp4"), Path("second.mp4")],
+                (2, 1),
+            )
+        with self.assertRaisesRegex(MergeError, "input not provided"):
+            options.resolved_split_positions(
+                [Path("first.mp4"), Path("third.mp4")],
+                (2, 2),
+            )
+        with self.assertRaisesRegex(MergeError, "outside the 2x2 grid"):
+            MergeOptions(
+                split_screen=True,
+                split_grid=(2, 2),
+                split_positions={Path("first.mp4"): (3, 1)},
+            ).resolved_split_grid(2, 1280, 720)
+        for gap in (-2, 3, True):
+            with self.subTest(gap=gap), self.assertRaisesRegex(
+                MergeError, "nonnegative even pixel"
+            ):
+                MergeOptions(split_screen=True, split_gap=gap)
+
+    def test_split_order_assigns_tiles_and_positions_override_order(self) -> None:
+        inputs = [
+            Path("first.mp4"),
+            Path("second.mp4"),
+            Path("third.mp4"),
+        ]
+        ordered = MergeOptions(
+            split_screen=True,
+            input_order=(2, 3, 1),
+        )
+        self.assertEqual(
+            ordered.resolved_split_positions(inputs, (3, 1)),
+            ((0, 2), (0, 0), (0, 1)),
+        )
+
+        with_positions = MergeOptions(
+            split_screen=True,
+            input_order=(2, 3, 1),
+            split_positions={Path("first.mp4"): (1, 3)},
+        )
+        self.assertEqual(
+            with_positions.resolved_split_positions(inputs, (3, 1)),
+            ((0, 2), (0, 0), (0, 1)),
+        )
+
+    def test_input_order_rejects_incomplete_or_out_of_range_input_lists(self) -> None:
+        inputs = [Path("first.mp4"), Path("second.mp4"), Path("third.mp4")]
+        for order in ((2, 1), (2, 3, 4)):
+            with self.subTest(order=order), self.assertRaisesRegex(
+                MergeError, "list every input number exactly once"
+            ):
+                MergeOptions(
+                    split_screen=True,
+                    input_order=order,
+                ).resolved_split_positions(inputs, (3, 1))
+        self.assertEqual(
+            MergeOptions(input_order=(2, 1)).resolved_input_order(2),
+            (1, 0),
+        )
+
+    def test_split_filter_graph_applies_gap_and_custom_cell_positions(self) -> None:
+        videos = [video("first.mp4", 1), video("second.mp4", 1)]
+        graph = _filter_graph(
+            videos,
+            [],
+            1280,
+            720,
+            split_grid=(2, 2),
+            split_positions=((0, 1), (0, 0)),
+            split_gap=8,
+            total_duration=1,
+        )
+
+        self.assertIn("layout=644_0|0_0:fill=black", graph)
+        self.assertIn("scale=636:356", graph)
 
     def test_rejects_missing_or_invalid_per_input_intervals(self) -> None:
         videos = [video("first.mp4", 1), video("second.mp4", 1)]
@@ -506,6 +752,143 @@ class MergeValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(MergeError, "speed.*finite.*greater than zero"):
             MergeOptions(file_speeds={Path("first.mp4"): math.inf})
 
+    def test_merge_options_validate_encoding_settings(self) -> None:
+        self.assertEqual(MergeOptions(encoder_preset="fast").encoder_preset, "fast")
+        self.assertEqual(MergeOptions(bitrate="5M").bitrate, "5M")
+        self.assertEqual(
+            MergeOptions(metadata_title="A title").metadata_title,
+            "A title",
+        )
+        for options in (
+            {"encoder_preset": "invalid"},
+            {"bitrate": "0"},
+            {"bitrate": "-1M"},
+            {"bitrate": "5 MB"},
+            {"metadata_title": "bad\0title"},
+        ):
+            with self.subTest(options=options), self.assertRaises(MergeError):
+                MergeOptions(**options)
+
+    def test_merge_options_validate_picture_in_picture_and_color_settings(self) -> None:
+        options = MergeOptions(
+            pip_mode=True,
+            pip_position=(12, 20),
+            pip_size=(160, 90),
+            pip_opacity=0.5,
+            pip_border_color="#ffffff",
+            pip_border_width=4,
+            color_adjustment=ColorAdjustment(brightness=0.1),
+            file_color_adjustments={
+                Path("first.mp4"): {"contrast": 1.5},
+            },
+        )
+        self.assertEqual(options.pip_position, (12, 20))
+        self.assertEqual(
+            options.resolved_color_adjustments(
+                [Path("first.mp4"), Path("second.mp4")]
+            ),
+            (
+                ColorAdjustment(brightness=0.1, contrast=1.5),
+                ColorAdjustment(brightness=0.1),
+            ),
+        )
+        invalid_options = (
+            {"pip_mode": True, "split_screen": True},
+            {"pip_mode": True, "pip_position": (1, 0)},
+            {"pip_mode": True, "pip_size": (100, 91)},
+            {"pip_mode": True, "pip_opacity": 1.1},
+            {"pip_mode": True, "pip_border_color": "bad color!"},
+            {"pip_mode": True, "pip_border_width": 0},
+            {"color_adjustment": ColorAdjustment(brightness=1.1)},
+            {
+                "file_color_adjustments": {
+                    Path("first.mp4"): {"hue": 181},
+                },
+            },
+        )
+        for values in invalid_options:
+            with self.subTest(values=values), self.assertRaises(MergeError):
+                MergeOptions(**values)
+
+    def test_ffmpeg_command_uses_custom_encoding_and_metadata_options(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = [root / "first.mp4", root / "second.mp4"]
+            output = root / "output.mp4"
+            for path in inputs:
+                path.touch()
+
+            def create_output(command: list[str], *args: object) -> None:
+                del args
+                Path(command[-1]).write_bytes(b"encoded")
+
+            with (
+                patch("video_merger.engine.shutil.which", return_value="ffmpeg"),
+                patch(
+                    "video_merger.engine.probe_video",
+                    side_effect=[
+                        video(str(inputs[0]), 1),
+                        video(str(inputs[1]), 1),
+                    ],
+                ),
+                patch(
+                    "video_merger.engine._run_ffmpeg",
+                    side_effect=create_output,
+                ) as run_ffmpeg,
+            ):
+                VideoMerger(
+                    MergeOptions(
+                        no_audio=True,
+                        encoder_preset="fast",
+                        bitrate="5M",
+                        metadata_title="A title",
+                    )
+                ).merge(inputs, output)
+
+            command = run_ffmpeg.call_args.args[0]
+            self.assertIn("-preset", command)
+            self.assertEqual(command[command.index("-preset") + 1], "fast")
+            self.assertIn("-b:v", command)
+            self.assertEqual(command[command.index("-b:v") + 1], "5M")
+            self.assertNotIn("-crf", command)
+            self.assertEqual(
+                command[command.index("-metadata") + 1],
+                "title=A title",
+            )
+
+    def test_ffmpeg_default_encoding_options_remain_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = [root / "first.mp4", root / "second.mp4"]
+            output = root / "output.mp4"
+            for path in inputs:
+                path.touch()
+
+            def create_output(command: list[str], *args: object) -> None:
+                del args
+                Path(command[-1]).write_bytes(b"encoded")
+
+            with (
+                patch("video_merger.engine.shutil.which", return_value="ffmpeg"),
+                patch(
+                    "video_merger.engine.probe_video",
+                    side_effect=[
+                        video(str(inputs[0]), 1),
+                        video(str(inputs[1]), 1),
+                    ],
+                ),
+                patch(
+                    "video_merger.engine._run_ffmpeg",
+                    side_effect=create_output,
+                ) as run_ffmpeg,
+            ):
+                VideoMerger(MergeOptions(no_audio=True)).merge(inputs, output)
+
+            command = run_ffmpeg.call_args.args[0]
+            self.assertEqual(command[command.index("-preset") + 1], "veryfast")
+            self.assertEqual(command[command.index("-crf") + 1], "20")
+            self.assertNotIn("-b:v", command)
+
     def test_rejects_invalid_background_audio_settings(self) -> None:
         invalid_options = (
             {"background_audio_volume": 2.1},
@@ -543,6 +926,180 @@ class MergeValidationTests(unittest.TestCase):
 
 
 class MergeIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "FFmpeg and ffprobe are required for integration tests",
+    )
+    def test_picture_in_picture_overlays_second_input_with_border_and_opacity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            background = root / "background.mp4"
+            overlay = root / "overlay.mp4"
+            output = root / "pip.mp4"
+            for path, color, dimensions, duration in (
+                (background, "red", "128x96", "0.8"),
+                (overlay, "blue", "128x96", "0.25"),
+            ):
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c={color}:s={dimensions}:r=30:d={duration}",
+                        "-an",
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        str(path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            VideoMerger(
+                MergeOptions(
+                    pip_mode=True,
+                    resolution=(128, 96),
+                    pip_size=(32, 24),
+                    pip_position=(16, 14),
+                    pip_opacity=0.5,
+                    pip_border_color="white",
+                    pip_border_width=2,
+                    color_adjustment=ColorAdjustment(brightness=0.05),
+                    file_color_adjustments={overlay: {"saturation": 0.8}},
+                    no_audio=True,
+                )
+            ).merge([background, overlay], output)
+
+            merged = probe_video(output)
+            self.assertEqual((merged.width, merged.height), (128, 96))
+            self.assertAlmostEqual(merged.duration, 0.8, delta=0.15)
+
+            border_pixel = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    "0.3",
+                    "-i",
+                    str(output),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "crop=2:2:16:14,scale=1:1,format=rgb24",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ],
+                check=True,
+                capture_output=True,
+            )
+            self.assertEqual(len(border_pixel.stdout), 3)
+            self.assertTrue(all(channel > 180 for channel in border_pixel.stdout))
+
+
+    @unittest.skipUnless(
+        shutil.which("ffmpeg") and shutil.which("ffprobe"),
+        "FFmpeg and ffprobe are required for integration tests",
+    )
+    def test_split_screen_repeats_shorter_video_until_longest_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            short = root / "short.mp4"
+            long = root / "long.mp4"
+            output = root / "split.mp4"
+            for path, color, duration in (
+                (short, "red", "0.3"),
+                (long, "blue", "0.8"),
+            ):
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c={color}:s=64x32:r=30:d={duration}",
+                        "-an",
+                        "-c:v",
+                        "libx264",
+                        "-pix_fmt",
+                        "yuv420p",
+                        str(path),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+            VideoMerger(
+                MergeOptions(
+                    split_screen=True,
+                    split_grid=(2, 1),
+                    split_gap=4,
+                    split_positions={
+                        short: (1, 2),
+                        long: (1, 1),
+                    },
+                    resolution=(64, 32),
+                    no_audio=True,
+                    file_intervals={Path("unused.mp4"): 0.5},
+                    file_trims={Path("unused.mp4"): (1, 2)},
+                    file_weights={Path("unused.mp4"): 3},
+                    strategy=InterleaveStrategy.WEIGHTED,
+                )
+            ).merge(
+                [short, long],
+                output,
+                schedule=[Segment(99, 0, 1)],
+                export_plan=root / "ignored" / "schedule.json",
+            )
+
+            merged = probe_video(output)
+            self.assertAlmostEqual(merged.duration, 0.8, delta=0.15)
+            self.assertFalse((root / "ignored").exists())
+            samples = []
+            for x in (16, 50, 31):
+                samples.append(
+                    subprocess.run(
+                        [
+                            "ffmpeg",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-ss",
+                            "0.55",
+                            "-i",
+                            str(output),
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            f"crop=2:2:{x}:16,scale=1:1",
+                            "-pix_fmt",
+                            "rgb24",
+                            "-f",
+                            "rawvideo",
+                            "-",
+                        ],
+                        check=True,
+                        capture_output=True,
+                    ).stdout
+                )
+            self.assertEqual([len(sample) for sample in samples], [3, 3, 3])
+            self.assertGreater(samples[0][2], samples[0][0] * 2)
+            self.assertGreater(samples[1][0], samples[1][2] * 2)
+            self.assertLess(max(samples[2]), 40)
+
     @unittest.skipUnless(
         shutil.which("ffmpeg") and shutil.which("ffprobe"),
         "FFmpeg and ffprobe are required for integration tests",

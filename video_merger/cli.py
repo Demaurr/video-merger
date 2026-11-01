@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import math
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -22,13 +24,15 @@ from video_merger.merge import (
     _preview_output_path,
     _validate_resolution,
 )
-from video_merger.models import Segment
+from video_merger.models import ColorAdjustment, ENCODING_PRESETS, Segment
 from video_merger.schedule_plan import (
     SchedulePlan,
     load_schedule_plan,
     save_schedule_plan,
 )
 from video_merger.scheduler import validate_schedule
+
+_PROFILE_DIRECTORY = Path("config")
 
 
 class _InfoAction(argparse.Action):
@@ -42,6 +46,46 @@ class _InfoAction(argparse.Action):
         del parser, option_string
         setattr(namespace, self.dest, values)
         setattr(namespace, "info_requested", True)
+
+
+class _GridAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: tuple[int, int],
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "split_screen", True)
+
+
+class _SplitPositionAction(argparse._AppendAction):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: tuple[Path, int, int],
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        positions = list(getattr(namespace, self.dest, None) or [])
+        positions.append(values)
+        setattr(namespace, self.dest, positions)
+        setattr(namespace, "split_screen", True)
+
+
+class _InputOrderAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: tuple[int, ...],
+        option_string: str | None = None,
+    ) -> None:
+        del parser, option_string
+        setattr(namespace, self.dest, values)
 
 
 def _positive_interval(value: str) -> float:
@@ -94,6 +138,176 @@ def _resolution(value: str) -> tuple[int, int]:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _grid(value: str) -> tuple[int, int]:
+    dimensions = value.lower().split("x")
+    if len(dimensions) != 2:
+        raise argparse.ArgumentTypeError(
+            "grid must use the format COLUMNSxROWS, for example 2x2"
+        )
+    try:
+        columns, rows = (int(dimension) for dimension in dimensions)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "grid columns and rows must be positive integers"
+        ) from exc
+    if columns < 1 or rows < 1:
+        raise argparse.ArgumentTypeError(
+            "grid columns and rows must be positive integers"
+        )
+    return columns, rows
+
+
+def _split_gap(value: str) -> int:
+    try:
+        gap = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "grid gap must be a nonnegative even number of pixels"
+        ) from exc
+    if gap < 0 or gap % 2:
+        raise argparse.ArgumentTypeError(
+            "grid gap must be a nonnegative even number of pixels"
+        )
+    return gap
+
+
+def _split_position(value: str) -> tuple[Path, int, int]:
+    path_text, separator, coordinates = value.rpartition("=")
+    row_text, coordinate_separator, column_text = coordinates.partition(",")
+    if (
+        not separator
+        or not path_text
+        or not coordinate_separator
+        or not row_text
+        or not column_text
+        or "," in column_text
+    ):
+        raise argparse.ArgumentTypeError(
+            "use VIDEO=ROW,COLUMN with one-based positive coordinates, "
+            "for example clip.mp4=1,2"
+        )
+    try:
+        row, column = int(row_text), int(column_text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "split-screen row and column must be positive integers"
+        ) from exc
+    if row < 1 or column < 1:
+        raise argparse.ArgumentTypeError(
+            "split-screen row and column must be positive integers"
+        )
+    return Path(path_text), row, column
+
+
+def _input_order(value: str) -> tuple[int, ...]:
+    try:
+        order = tuple(int(item) for item in value.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "video order must be a comma-separated list of positive input numbers"
+        ) from exc
+    if not order or any(index < 1 for index in order):
+        raise argparse.ArgumentTypeError(
+            "video order must contain positive one-based input numbers"
+        )
+    if len(set(order)) != len(order):
+        raise argparse.ArgumentTypeError("video order cannot contain duplicates")
+    return order
+
+
+def _pip_position(value: str) -> tuple[int, int]:
+    parts = value.split(",")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError(
+            "picture-in-picture position must use X,Y pixel coordinates"
+        )
+    try:
+        x, y = (int(part) for part in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "picture-in-picture position must use integer pixel coordinates"
+        ) from exc
+    if x < 0 or y < 0 or x % 2 or y % 2:
+        raise argparse.ArgumentTypeError(
+            "picture-in-picture coordinates must be nonnegative even pixel values"
+        )
+    return x, y
+
+
+def _pip_size(value: str) -> tuple[int, int]:
+    try:
+        return _resolution(value)
+    except argparse.ArgumentTypeError as exc:
+        raise argparse.ArgumentTypeError(
+            "picture-in-picture size must use positive even WIDTHxHEIGHT values"
+        ) from exc
+
+
+def _pip_opacity(value: str) -> float:
+    try:
+        opacity = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("opacity must be a number from 0 to 1") from exc
+    if not math.isfinite(opacity) or not 0 <= opacity <= 1:
+        raise argparse.ArgumentTypeError("opacity must be a number from 0 to 1")
+    return opacity
+
+
+def _color_component(name: str, value: str) -> float:
+    bounds = {
+        "brightness": (-1.0, 1.0),
+        "contrast": (0.0, 3.0),
+        "saturation": (0.0, 3.0),
+        "gamma": (0.1, 10.0),
+        "hue": (-180.0, 180.0),
+    }
+    low, high = bounds[name]
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{name} must be a number") from exc
+    if not math.isfinite(number) or not low <= number <= high:
+        raise argparse.ArgumentTypeError(
+            f"{name} must be between {low:g} and {high:g}"
+        )
+    return number
+
+
+def _color_component_parser(name: str):
+    def parse(value: str) -> float:
+        return _color_component(name, value)
+
+    return parse
+
+
+def _file_color(value: str) -> tuple[Path, dict[str, float]]:
+    path_text, separator, settings = value.rpartition("=")
+    if not separator or not path_text or not settings:
+        raise argparse.ArgumentTypeError(
+            "use VIDEO=adjustment:value,..., for example "
+            "clip.mp4=brightness:0.1,contrast:1.2"
+        )
+    adjustments: dict[str, float] = {}
+    for item in settings.split(","):
+        name, value_separator, number = item.partition(":")
+        if (
+            not value_separator
+            or name not in {"brightness", "contrast", "saturation", "gamma", "hue"}
+            or not number
+            or name in adjustments
+        ):
+            raise argparse.ArgumentTypeError(
+                f"invalid or repeated per-video color adjustment '{item}'"
+            )
+        try:
+            adjustments[name] = _color_component(name, number)
+        except argparse.ArgumentTypeError as exc:
+            raise argparse.ArgumentTypeError(
+                f"invalid {name} for '{path_text}': {exc}"
+            ) from exc
+    return Path(path_text), adjustments
+
+
 def _audio_volume(value: str) -> float:
     try:
         volume = float(value)
@@ -102,6 +316,18 @@ def _audio_volume(value: str) -> float:
     if not math.isfinite(volume) or not 0 <= volume <= 2:
         raise argparse.ArgumentTypeError("volume must be between 0 and 2")
     return volume
+
+
+def _bitrate(value: str) -> str:
+    if re.fullmatch(
+        r"(?:[1-9]\d*(?:\.\d+)?|0?\.\d+)[kKmMgG]?",
+        value,
+    ) is None:
+        raise argparse.ArgumentTypeError(
+            "bitrate must be a positive number optionally followed by k, M, or G "
+            "(for example 5M)"
+        )
+    return value
 
 
 def _nonnegative_duration(value: str) -> float:
@@ -218,6 +444,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="input video files, in the order they should be interleaved",
     )
     parser.add_argument(
+        "--profile",
+        metavar="NAME",
+        help="load settings from config/NAME.json",
+    )
+    parser.add_argument(
+        "--save-profile",
+        metavar="NAME",
+        help="save the effective settings to config/NAME.json and exit",
+    )
+    parser.add_argument(
         "--info",
         nargs="?",
         action=_InfoAction,
@@ -294,6 +530,138 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="VIDEO=START:END",
         help="include only the selected time range from an input video (repeatable)",
     )
+    parser.add_argument(
+        "--split",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        dest="split_screen",
+        help="show all input videos simultaneously in a split-screen layout",
+    )
+    parser.add_argument(
+        "--grid",
+        action=_GridAction,
+        type=_grid,
+        metavar="COLUMNSxROWS",
+        dest="split_grid",
+        help="set split-screen grid dimensions (also enables split-screen mode)",
+    )
+    parser.add_argument(
+        "--gap",
+        type=_split_gap,
+        default=0,
+        metavar="PIXELS",
+        dest="split_gap",
+        help="even pixel spacing between split-screen tiles (default: 0)",
+    )
+    parser.add_argument(
+        "--position",
+        action=_SplitPositionAction,
+        type=_split_position,
+        default=[],
+        metavar="VIDEO=ROW,COLUMN",
+        dest="split_positions",
+        help=(
+            "place a video at a one-based grid row and column (repeatable); "
+            "unassigned videos fill remaining cells in input order"
+        ),
+    )
+    parser.add_argument(
+        "--pip",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        dest="pip_mode",
+        help="overlay the second input video over the first (picture-in-picture)",
+    )
+    parser.add_argument(
+        "--pip-position",
+        type=_pip_position,
+        default=None,
+        metavar="X,Y",
+        help="set picture-in-picture overlay position in output pixels",
+    )
+    parser.add_argument(
+        "--pip-size",
+        type=_pip_size,
+        default=None,
+        metavar="WIDTHxHEIGHT",
+        help="set picture-in-picture overlay dimensions (default: one quarter of output)",
+    )
+    parser.add_argument(
+        "--pip-opacity",
+        type=_pip_opacity,
+        default=1.0,
+        metavar="LEVEL",
+        help="set picture-in-picture opacity from 0 to 1 (default: 1)",
+    )
+    parser.add_argument(
+        "--pip-border",
+        default=None,
+        metavar="COLOR",
+        help="draw a border around the picture-in-picture overlay",
+    )
+    parser.add_argument(
+        "--pip-border-width",
+        type=int,
+        default=2,
+        metavar="PIXELS",
+        help="picture-in-picture border width in positive even pixels (default: 2)",
+    )
+    parser.add_argument(
+        "--brightness",
+        type=_color_component_parser("brightness"),
+        default=0.0,
+        metavar="VALUE",
+        help="global brightness adjustment from -1 to 1 (default: 0)",
+    )
+    parser.add_argument(
+        "--contrast",
+        type=_color_component_parser("contrast"),
+        default=1.0,
+        metavar="VALUE",
+        help="global contrast multiplier from 0 to 3 (default: 1)",
+    )
+    parser.add_argument(
+        "--saturation",
+        type=_color_component_parser("saturation"),
+        default=1.0,
+        metavar="VALUE",
+        help="global saturation multiplier from 0 to 3 (default: 1)",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=_color_component_parser("gamma"),
+        default=1.0,
+        metavar="VALUE",
+        help="global gamma from 0.1 to 10 (default: 1)",
+    )
+    parser.add_argument(
+        "--hue",
+        type=_color_component_parser("hue"),
+        default=0.0,
+        metavar="DEGREES",
+        help="global hue rotation from -180 to 180 degrees (default: 0)",
+    )
+    parser.add_argument(
+        "--file-color",
+        action="append",
+        type=_file_color,
+        default=[],
+        metavar="VIDEO=KEY:VALUE,...",
+        help="override color values for a video (repeatable)",
+    )
+    parser.add_argument(
+        "--order",
+        action=_InputOrderAction,
+        type=_input_order,
+        default=None,
+        metavar="NUMBERS",
+        dest="input_order",
+        help=(
+            "set input processing or split-screen placement order using one-based "
+            "input numbers (for example 2,3,1); explicit --position values take "
+            "precedence"
+        ),
+    )
     audio_source = parser.add_mutually_exclusive_group()
     audio_source.add_argument(
         "--audio-from",
@@ -312,7 +680,15 @@ def build_parser() -> argparse.ArgumentParser:
     audio_source.add_argument(
         "--no-audio",
         action="store_true",
+        default=False,
         help="create a video with no audio stream",
+    )
+    audio_source.add_argument(
+        "--with-audio",
+        action="store_false",
+        dest="no_audio",
+        default=False,
+        help="enable audio, overriding a profile's no-audio setting",
     )
     parser.add_argument(
         "--volume",
@@ -385,12 +761,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--overwrite",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="replace the output if it already exists",
     )
     parser.add_argument(
         "--preview",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=False,
         help="create a lower-resolution preview file instead of the full output",
     )
     parser.add_argument(
@@ -406,6 +784,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="fit videos by padding, cropping, or stretching (default: pad)",
     )
     parser.add_argument(
+        "--preset",
+        choices=ENCODING_PRESETS,
+        default=None,
+        dest="encoder_preset",
+        help="H.264 encoding speed/efficiency preset (default: veryfast; preview: ultrafast)",
+    )
+    parser.add_argument(
+        "--bitrate",
+        type=_bitrate,
+        default=None,
+        metavar="RATE",
+        help="target video bitrate, such as 5M (replaces the default CRF quality setting)",
+    )
+    parser.add_argument(
+        "--metadata-title",
+        default=None,
+        metavar="TITLE",
+        help="set the output video's title metadata",
+    )
+    parser.add_argument(
         "--log-file",
         type=Path,
         metavar="FILE",
@@ -414,6 +812,219 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     parser.add_argument("--ffprobe", default="ffprobe", help="ffprobe executable")
     return parser
+
+
+def _profile_file(name: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        raise MergeError(
+            "Profile names must start with a letter or number and contain only "
+            "letters, numbers, underscores, or hyphens."
+        )
+    return _PROFILE_DIRECTORY / f"{name}.json"
+
+
+def _profile_value(action: argparse.Action, value: object, dest: str) -> object:
+    if value is None:
+        if isinstance(action, argparse._AppendAction) or dest in {
+            "inputs",
+            "no_audio",
+            "overwrite",
+            "preview",
+        }:
+            raise MergeError(f"Profile setting '{dest}' cannot be null.")
+        return None
+    if isinstance(action, argparse._AppendAction):
+        if not isinstance(value, list):
+            raise MergeError(f"Profile setting '{dest}' must be a list.")
+        return [_profile_action_value(action, item, dest) for item in value]
+    if dest == "inputs":
+        if not isinstance(value, list):
+            raise MergeError("Profile setting 'inputs' must be a list.")
+        return [_profile_action_value(action, item, dest) for item in value]
+    if isinstance(
+        action,
+        (
+            argparse._StoreTrueAction,
+            argparse._StoreFalseAction,
+            argparse.BooleanOptionalAction,
+        ),
+    ):
+        if not isinstance(value, bool):
+            raise MergeError(f"Profile setting '{dest}' must be a boolean.")
+        return value
+    return _profile_action_value(action, value, dest)
+
+
+def _profile_action_value(
+    action: argparse.Action,
+    value: object,
+    dest: str,
+) -> object:
+    if action.type is not None:
+        try:
+            if dest in {"resolution", "split_grid", "pip_size"} and isinstance(
+                value, list
+            ):
+                if len(value) != 2:
+                    raise ValueError(
+                        f"{dest} must contain exactly two dimensions"
+                    )
+                value = f"{value[0]}x{value[1]}"
+            elif dest == "pip_position" and isinstance(value, list):
+                if len(value) != 2:
+                    raise ValueError("pip_position must contain exactly two coordinates")
+                value = f"{value[0]},{value[1]}"
+            elif dest in {"input_order", "split_order"} and isinstance(
+                value, list
+            ):
+                value = ",".join(str(item) for item in value)
+            value = action.type(value)
+        except (argparse.ArgumentTypeError, TypeError, ValueError) as exc:
+            raise MergeError(f"Invalid profile setting '{dest}': {exc}") from exc
+    if action.choices is not None and value not in action.choices:
+        choices = ", ".join(str(choice) for choice in action.choices)
+        raise MergeError(
+            f"Invalid profile setting '{dest}': choose from {choices}."
+        )
+    return value
+
+
+def _load_profile(parser: argparse.ArgumentParser, name: str) -> dict[str, object]:
+    path = _profile_file(name)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise MergeError(f"Could not parse profile '{path}': {exc.msg}.") from exc
+    except UnicodeDecodeError as exc:
+        raise MergeError(f"Profile is not valid UTF-8: '{path}'.") from exc
+    if not isinstance(data, dict):
+        raise MergeError(f"Profile must contain a JSON object: '{path}'.")
+
+    actions = {
+        action.dest: action
+        for action in parser._actions
+        if action.dest not in {"help", "profile", "save_profile", "info"}
+    }
+    defaults: dict[str, object] = {}
+    for dest, value in data.items():
+        if dest == "split_order":
+            dest = "input_order"
+        action = actions.get(dest)
+        if action is None or dest == "info_requested":
+            raise MergeError(f"Unknown profile setting '{dest}' in '{path}'.")
+        defaults[dest] = _profile_value(action, value, dest)
+    return defaults
+
+
+def _option_was_supplied(
+    argv: Sequence[str],
+    action: argparse.Action,
+) -> bool:
+    return any(
+        argument == option or argument.startswith(f"{option}=")
+        for argument in argv
+        for option in action.option_strings
+    )
+
+
+def _apply_cli_profile_overrides(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    argv: Sequence[str],
+    profile_defaults: dict[str, object],
+) -> None:
+    for dest, default in profile_defaults.items():
+        action = next(
+            (candidate for candidate in parser._actions if candidate.dest == dest),
+            None,
+        )
+        if (
+            action is not None
+            and isinstance(action, argparse._AppendAction)
+            and _option_was_supplied(argv, action)
+        ):
+            values = getattr(args, dest)
+            setattr(args, dest, values[len(default) :])
+
+    for group in parser._mutually_exclusive_groups:
+        supplied = [
+            action
+            for action in group._group_actions
+            if _option_was_supplied(argv, action)
+        ]
+        if not supplied:
+            continue
+        selected_dest = supplied[-1].dest
+        for action in group._group_actions:
+            if action.dest != selected_dest:
+                setattr(args, action.dest, action.default)
+
+
+def _serialized_profile_value(dest: str, value: object) -> object:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if dest == "resolution" and isinstance(value, tuple):
+        return f"{value[0]}x{value[1]}"
+    if dest == "split_grid" and isinstance(value, tuple):
+        return f"{value[0]}x{value[1]}"
+    if dest == "pip_size" and isinstance(value, tuple):
+        return f"{value[0]}x{value[1]}"
+    if dest == "pip_position" and isinstance(value, tuple):
+        return f"{value[0]},{value[1]}"
+    if dest == "input_order" and isinstance(value, tuple):
+        return list(value)
+    if dest == "split_positions":
+        return [
+            f"{path}={row},{column}"
+            for path, row, column in value
+        ]
+    if dest == "inputs" and isinstance(value, list):
+        return [str(item) for item in value]
+    if dest in {"file_interval", "file_speed", "weight", "trim"}:
+        serialized = []
+        for path, setting in value:
+            if dest == "trim":
+                start, end = setting
+                serialized.append(f"{path}={start}:{end}")
+            else:
+                serialized.append(f"{path}={setting}")
+        return serialized
+    if dest == "file_color":
+        return [
+            f"{path}="
+            + ",".join(
+                f"{name}:{number:g}"
+                for name, number in values.items()
+            )
+            for path, values in value
+        ]
+    if isinstance(value, list):
+        return [
+            _serialized_profile_value(dest, item)
+            for item in value
+        ]
+    raise MergeError(f"Cannot save profile setting '{dest}'.")
+
+
+def _save_profile(
+    args: argparse.Namespace,
+    name: str,
+) -> Path:
+    path = _profile_file(name)
+    excluded = {"info", "info_requested", "profile", "save_profile"}
+    values = {
+        dest: _serialized_profile_value(dest, value)
+        for dest, value in vars(args).items()
+        if dest not in excluded
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(values, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def _format_time(seconds: float) -> str:
@@ -474,6 +1085,28 @@ def _merge_options(
         file_weights=file_weights,
         resolution=args.resolution,
         fit_mode=FitMode(args.fit),
+        split_screen=args.split_screen,
+        split_grid=args.split_grid,
+        split_gap=args.split_gap,
+        split_positions=_split_position_mapping(args.split_positions),
+        input_order=args.input_order,
+        pip_mode=args.pip_mode,
+        pip_position=args.pip_position,
+        pip_size=args.pip_size,
+        pip_opacity=args.pip_opacity,
+        pip_border_color=args.pip_border,
+        pip_border_width=args.pip_border_width,
+        color_adjustment=ColorAdjustment(
+            brightness=args.brightness,
+            contrast=args.contrast,
+            saturation=args.saturation,
+            gamma=args.gamma,
+            hue=args.hue,
+        ),
+        file_color_adjustments=_file_color_mapping(args.file_color),
+        encoder_preset=args.encoder_preset,
+        bitrate=args.bitrate,
+        metadata_title=args.metadata_title,
         audio_track=args.audio_track,
         audio_from_video=args.audio_from_video,
         audio_mode=AudioMode(args.audio_mode),
@@ -497,6 +1130,37 @@ def _merge_options(
         ffmpeg=args.ffmpeg,
         ffprobe=args.ffprobe,
     )
+
+
+def _file_color_mapping(
+    values: Sequence[tuple[Path, dict[str, float]]],
+) -> dict[Path, dict[str, float]]:
+    adjustments: dict[Path, dict[str, float]] = {}
+    for path, values_by_name in values:
+        resolved_path = path.expanduser().resolve()
+        existing = adjustments.setdefault(resolved_path, {})
+        duplicate_names = existing.keys() & values_by_name.keys()
+        if duplicate_names:
+            names = ", ".join(sorted(duplicate_names))
+            raise MergeError(
+                f"Color adjustment(s) {names} were specified more than once for '{path}'."
+            )
+        existing.update(values_by_name)
+    return adjustments
+
+
+def _split_position_mapping(
+    values: Sequence[tuple[Path, int, int]],
+) -> dict[Path, tuple[int, int]]:
+    positions: dict[Path, tuple[int, int]] = {}
+    for path, row, column in values:
+        resolved_path = path.expanduser().resolve()
+        if resolved_path in positions:
+            raise MergeError(
+                f"Split-screen position was specified more than once for '{path}'."
+            )
+        positions[resolved_path] = (row, column)
+    return positions
 
 
 def _format_merge_info(
@@ -536,6 +1200,188 @@ def _format_merge_info(
     except MediaError as exc:
         raise MergeError(str(exc)) from exc
 
+    if options.pip_mode:
+        if len(inputs) != 2:
+            raise MergeError(
+                "Picture-in-picture mode requires exactly two input videos."
+            )
+        speeds = [
+            options.file_speeds.get(path, options.default_speed) for path in inputs
+        ]
+        output_width, output_height = options.resolution or (
+            videos[0].width,
+            videos[0].height,
+        )
+        if options.preview:
+            scale = min(1.0, 480 / max(output_width, output_height))
+            output_width = max(
+                2,
+                int(output_width * scale) - int(output_width * scale) % 2,
+            )
+            output_height = max(
+                2,
+                int(output_height * scale) - int(output_height * scale) % 2,
+            )
+        pip_width, pip_height = options.pip_size or (
+            max(2, (output_width // 4) // 2 * 2),
+            max(2, (output_height // 4) // 2 * 2),
+        )
+        pip_x, pip_y = options.pip_position or (
+            max(0, output_width - pip_width - 16),
+            max(0, output_height - pip_height - 16),
+        )
+        if pip_x + pip_width > output_width or pip_y + pip_height > output_height:
+            raise MergeError(
+                "Picture-in-picture overlay must fit within the output dimensions."
+            )
+        output = Path(args.output).expanduser().resolve()
+        if options.preview:
+            output = _preview_output_path(output)
+        if any(
+            os.path.normcase(str(path)) == os.path.normcase(str(output))
+            for path in inputs
+        ):
+            raise MergeError("The output path must be different from every input path.")
+        return "\n".join(
+            [
+                "Picture-in-picture merge plan (no output will be created):",
+                f"Background: {inputs[0]}",
+                f"Overlay: {inputs[1]}",
+                f"Overlay geometry: {pip_width}x{pip_height} at {pip_x},{pip_y}",
+                f"Overlay opacity: {options.pip_opacity:g}",
+                f"Overlay border: {options.pip_border_color or 'none'}",
+                f"Output resolution: {output_width}x{output_height}",
+                f"Expected duration: {_format_duration(videos[0].duration / speeds[0])}",
+                f"Fit mode: {options.fit_mode.value}",
+                f"Output file: {output}",
+            ]
+        )
+
+    if options.split_screen:
+        speeds = [
+            options.file_speeds.get(path, options.default_speed) for path in inputs
+        ]
+        total_duration = max(
+            info.duration / speed for info, speed in zip(videos, speeds)
+        )
+        output_width, output_height = options.resolution or (
+            videos[0].width,
+            videos[0].height,
+        )
+        audio_source = options.audio_track or options.audio_from_video
+        if audio_source is not None:
+            if not audio_source.is_file():
+                raise MergeError(
+                    f"Audio track does not exist or is not a file: '{audio_source}'."
+                )
+            if (
+                options.audio_from_video is not None
+                and options.audio_from_video not in set(inputs)
+            ):
+                raise MergeError(
+                    "Audio source video must also be listed as an input: "
+                    f"'{options.audio_from_video}'."
+                )
+            try:
+                probe_audio(audio_source, options.ffprobe)
+            except MediaError as exc:
+                raise MergeError(str(exc)) from exc
+        output = Path(args.output).expanduser().resolve()
+        if options.preview:
+            output = _preview_output_path(output)
+            scale = min(1.0, 480 / max(output_width, output_height))
+            output_width = max(
+                2,
+                int(output_width * scale) - int(output_width * scale) % 2,
+            )
+            output_height = max(
+                2,
+                int(output_height * scale) - int(output_height * scale) % 2,
+            )
+        columns, rows = options.resolved_split_grid(
+            len(inputs),
+            output_width,
+            output_height,
+            options.split_gap,
+        )
+        positions = options.resolved_split_positions(inputs, (columns, rows))
+        if any(
+            os.path.normcase(str(path)) == os.path.normcase(str(output))
+            for path in inputs
+        ):
+            raise MergeError("The output path must be different from every input path.")
+        if not output.suffix:
+            raise MergeError("The output path must include a file extension.")
+        if not output.parent.is_dir():
+            raise MergeError(f"Output directory does not exist: '{output.parent}'.")
+        if output.exists() and not options.overwrite:
+            raise MergeError(
+                f"Output already exists: '{output}'. Use --overwrite to replace it."
+            )
+        if shutil.which(options.ffmpeg) is None:
+            raise MergeError(f"FFmpeg executable not found: '{options.ffmpeg}'.")
+        lines = [
+            "Split-screen merge plan (no output will be created):",
+            "",
+            (
+                f"Layout: {columns} columns x {rows} rows; "
+                "unassigned videos fill left-to-right, then top-to-bottom; "
+                f"gap {options.split_gap}px"
+            ),
+        ]
+        for index, (info, speed, position) in enumerate(
+            zip(videos, speeds, positions)
+        ):
+            row, column = position
+            lines.extend(
+                [
+                    "",
+                    f"Input {index + 1} (row {row + 1}, column {column + 1}):",
+                    _format_video_info(info),
+                    f"Playback speed: {speed:g}x",
+                    f"Repeat: {'yes' if info.duration / speed < total_duration else 'no'}",
+                    *(
+                        ["Position: explicitly selected"]
+                        if inputs[index] in options.split_positions
+                        else []
+                    ),
+                ]
+            )
+        lines.extend(
+            [
+                "",
+                "Merge settings:",
+                f"Expected duration: {_format_duration(total_duration)}",
+                f"Output resolution: {output_width}x{output_height}",
+                f"Fit mode: {options.fit_mode.value}",
+                "Audio: "
+                f"{'disabled' if options.no_audio else options.audio_mode.value}",
+                (
+                    f"Audio source: {audio_source}"
+                    if audio_source is not None
+                    else f"Audio source: first input ({inputs[0]})"
+                ),
+                f"Final fade-in: {options.fade_in:g} seconds",
+                f"Final fade-out: {options.fade_out:g} seconds",
+                f"Output file: {output}",
+                *(
+                    ["Ignored in split mode: section intervals, trims, weights, "
+                     "interleaving strategy, and schedule plans."]
+                    if (
+                        args.import_plan is not None
+                        or args.export_plan is not None
+                        or args.trim
+                        or args.weight
+                        or args.file_interval
+                        or args.interval != 2.0
+                        or args.strategy != InterleaveStrategy.ROUND_ROBIN.value
+                    )
+                    else []
+                ),
+            ]
+        )
+        return "\n".join(lines)
+
     intervals = [
         options.file_intervals.get(path, options.default_interval) for path in inputs
     ]
@@ -552,6 +1398,7 @@ def _format_merge_info(
             speeds,
             options.strategy,
             weights,
+            source_order=options.resolved_input_order(len(inputs)),
         )
     else:
         segments = validate_schedule(videos, schedule_override)
@@ -750,9 +1597,9 @@ def _configure_file_logger(
         protected_paths.append(args.audio_track)
     if args.audio_from_video is not None:
         protected_paths.append(args.audio_from_video)
-    if args.import_plan is not None:
+    if args.import_plan is not None and not args.split_screen:
         protected_paths.append(args.import_plan)
-    if args.export_plan is not None:
+    if args.export_plan is not None and not args.split_screen:
         protected_paths.append(args.export_plan)
     if args.preview:
         protected_paths.append(_preview_output_path(args.output))
@@ -783,8 +1630,16 @@ def _run_main(
     logger: logging.Logger | None,
     imported_plan: SchedulePlan | None,
 ) -> int:
+    split_mode = args.split_screen
+    if args.pip_mode and split_mode:
+        parser.error("--pip cannot be combined with split-screen options")
+    if args.pip_mode and (args.import_plan is not None or args.export_plan is not None):
+        parser.error("--pip cannot be combined with schedule plan options")
     if args.info_requested and args.info is not None:
-        if args.inputs or args.import_plan is not None or args.export_plan is not None:
+        if args.inputs or (
+            not split_mode
+            and (args.import_plan is not None or args.export_plan is not None)
+        ):
             if logger is not None:
                 logger.error(
                     "--info VIDEO cannot be combined with merge inputs or schedule plans."
@@ -801,7 +1656,7 @@ def _run_main(
         if logger is not None:
             logger.info("Inspected video: %s", args.info)
         return 0
-    if imported_plan is not None:
+    if imported_plan is not None and not split_mode:
         if args.inputs and len(args.inputs) != len(imported_plan.inputs):
             message = (
                 "When overriding inputs for an imported schedule, provide exactly "
@@ -819,11 +1674,12 @@ def _run_main(
                 args.strategy != InterleaveStrategy.ROUND_ROBIN.value,
                 bool(args.weight),
                 bool(args.trim),
+                args.input_order is not None,
             )
         ):
             message = (
-                "section intervals, trims, speeds, weights, and strategy are "
-                "already fixed by --import-plan."
+                "section intervals, trims, speeds, weights, strategy, and input "
+                "order are already fixed by --import-plan."
             )
             if logger is not None:
                 logger.error("%s", message)
@@ -835,6 +1691,8 @@ def _run_main(
         if logger is not None:
             logger.error("At least two input videos are required.")
         parser.error("provide at least two input videos")
+    if args.pip_mode and len(args.inputs) != 2:
+        parser.error("--pip requires exactly two input videos")
     if any(
         value is not None
         for value in (
@@ -851,17 +1709,19 @@ def _run_main(
             "background audio options require --audio-from or --audio-from-video"
         )
     file_intervals: dict[Path, float] = {}
-    for path, interval in args.file_interval:
-        resolved_path = path.expanduser().resolve()
-        if resolved_path in file_intervals:
-            if logger is not None:
-                logger.error("Interval specified more than once for '%s'.", path)
-            parser.error(f"interval specified more than once for '{path}'")
-        file_intervals[resolved_path] = interval
+    if not split_mode:
+        for path, interval in args.file_interval:
+            resolved_path = path.expanduser().resolve()
+            if resolved_path in file_intervals:
+                if logger is not None:
+                    logger.error("Interval specified more than once for '%s'.", path)
+                parser.error(f"interval specified more than once for '{path}'")
+            file_intervals[resolved_path] = interval
     file_trims: dict[Path, list[tuple[float, float]]] = {}
-    for path, trim in args.trim:
-        resolved_path = path.expanduser().resolve()
-        file_trims.setdefault(resolved_path, []).append(trim)
+    if not split_mode:
+        for path, trim in args.trim:
+            resolved_path = path.expanduser().resolve()
+            file_trims.setdefault(resolved_path, []).append(trim)
     try:
         file_speeds: dict[Path, float] = {}
         for path, speed in args.file_speed:
@@ -872,13 +1732,14 @@ def _run_main(
                 parser.error(f"speed specified more than once for '{path}'")
             file_speeds[resolved_path] = speed
         file_weights: dict[Path, float] = {}
-        for path, weight in args.weight:
-            resolved_path = path.expanduser().resolve()
-            if resolved_path in file_weights:
-                if logger is not None:
-                    logger.error("Weight specified more than once for '%s'.", path)
-                parser.error(f"weight specified more than once for '{path}'")
-            file_weights[resolved_path] = weight
+        if not split_mode:
+            for path, weight in args.weight:
+                resolved_path = path.expanduser().resolve()
+                if resolved_path in file_weights:
+                    if logger is not None:
+                        logger.error("Weight specified more than once for '%s'.", path)
+                    parser.error(f"weight specified more than once for '{path}'")
+                file_weights[resolved_path] = weight
         options = _merge_options(
             args,
             file_intervals,
@@ -886,6 +1747,8 @@ def _run_main(
             file_speeds,
             file_weights,
         )
+        if args.input_order is not None:
+            options.resolved_input_order(len(args.inputs))
         if args.info_requested:
             report = _format_merge_info(
                 args,
@@ -899,14 +1762,14 @@ def _run_main(
                     if imported_plan is not None
                     else None
                 ),
-                args.export_plan,
+                args.export_plan if not split_mode else None,
             )
             print(report)
             if logger is not None:
                 logger.info("%s", report)
             return 0
         output = _preview_output_path(args.output) if args.preview else args.output
-        if args.import_plan is not None and os.path.normcase(
+        if not split_mode and args.import_plan is not None and os.path.normcase(
             str(args.import_plan.expanduser().resolve())
         ) == os.path.normcase(str(output.expanduser().resolve())):
             raise MergeError(
@@ -917,20 +1780,31 @@ def _run_main(
             for input_path in args.inputs:
                 logger.info("Input: %s", input_path)
             logger.info("Output: %s", output)
-            if args.import_plan is not None:
+            if args.import_plan is not None and not split_mode:
                 logger.info("Imported schedule: %s", args.import_plan)
-            if args.export_plan is not None:
+            if args.export_plan is not None and not split_mode:
                 logger.info("Exporting schedule: %s", args.export_plan)
-            logger.info(
-                "Settings: strategy=%s, fit=%s, resolution=%s",
-                options.strategy.value,
-                options.fit_mode.value,
-                (
-                    f"{options.resolution[0]}x{options.resolution[1]}"
-                    if options.resolution
-                    else "first input"
-                ),
-            )
+            if split_mode:
+                logger.info(
+                    "Settings: split-screen enabled, fit=%s, resolution=%s",
+                    options.fit_mode.value,
+                    (
+                        f"{options.resolution[0]}x{options.resolution[1]}"
+                        if options.resolution
+                        else "first input"
+                    ),
+                )
+            else:
+                logger.info(
+                    "Settings: strategy=%s, fit=%s, resolution=%s",
+                    options.strategy.value,
+                    options.fit_mode.value,
+                    (
+                        f"{options.resolution[0]}x{options.resolution[1]}"
+                        if options.resolution
+                        else "first input"
+                    ),
+                )
         print(
             f"Preparing to merge {len(args.inputs)} videos...",
             file=sys.stderr,
@@ -948,7 +1822,7 @@ def _run_main(
             schedule=(
                 imported_plan.segments if imported_plan is not None else None
             ),
-            export_plan=args.export_plan,
+            export_plan=args.export_plan if not split_mode else None,
         )
     except MergeError as exc:
         if logger is not None:
@@ -965,11 +1839,48 @@ def _run_main(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    argument_values = list(argv) if argv is not None else sys.argv[1:]
+    profile_parser = argparse.ArgumentParser(add_help=False)
+    profile_parser.add_argument("--profile")
     try:
+        profile_args, _ = profile_parser.parse_known_args(argument_values)
+        profile_defaults = (
+            _load_profile(parser, profile_args.profile)
+            if profile_args.profile is not None
+            else {}
+        )
+    except (MergeError, OSError) as exc:
+        print(f"{parser.prog}: {exc}", file=sys.stderr)
+        return 1
+    parser.set_defaults(**profile_defaults)
+    args = parser.parse_args(argument_values)
+    _apply_cli_profile_overrides(parser, args, argument_values, profile_defaults)
+    if "--no-pip" in argument_values and not args.pip_mode:
+        args.pip_position = None
+        args.pip_size = None
+        args.pip_opacity = 1.0
+        args.pip_border = None
+        args.pip_border_width = 2
+    if args.split_screen and "fit" not in profile_defaults:
+        fit_action = next(
+            action for action in parser._actions if action.dest == "fit"
+        )
+        if not _option_was_supplied(argument_values, fit_action):
+            args.fit = FitMode.CROP.value
+    if args.save_profile is not None:
+        try:
+            _merge_options(args, {}, {}, {}, {})
+            path = _save_profile(args, args.save_profile)
+        except (MergeError, OSError) as exc:
+            print(f"{parser.prog}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Saved profile: {path}")
+        return 0
+    try:
+        split_mode = args.split_screen
         imported_plan = (
             load_schedule_plan(args.import_plan)
-            if args.import_plan is not None
+            if args.import_plan is not None and not split_mode
             else None
         )
         if imported_plan is not None and not args.inputs:

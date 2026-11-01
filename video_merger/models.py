@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -29,6 +30,29 @@ class FitMode(str, Enum):
     PAD = "pad"
     CROP = "crop"
     STRETCH = "stretch"
+
+
+ENCODING_PRESETS = (
+    "ultrafast",
+    "superfast",
+    "veryfast",
+    "faster",
+    "fast",
+    "medium",
+    "slow",
+    "slower",
+    "veryslow",
+    "placebo",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ColorAdjustment:
+    brightness: float = 0.0
+    contrast: float = 1.0
+    saturation: float = 1.0
+    gamma: float = 1.0
+    hue: float = 0.0
 
 
 class MergeError(Exception):
@@ -80,6 +104,24 @@ class MergeOptions:
     file_weights: Mapping[Path, float] = field(default_factory=dict)
     resolution: tuple[int, int] | None = None
     fit_mode: FitMode = FitMode.PAD
+    split_screen: bool = False
+    split_grid: tuple[int, int] | None = None
+    split_gap: int = 0
+    split_positions: Mapping[Path, tuple[int, int]] = field(default_factory=dict)
+    input_order: tuple[int, ...] | None = None
+    encoder_preset: str | None = None
+    bitrate: str | None = None
+    metadata_title: str | None = None
+    pip_mode: bool = False
+    pip_position: tuple[int, int] | None = None
+    pip_size: tuple[int, int] | None = None
+    pip_opacity: float = 1.0
+    pip_border_color: str | None = None
+    pip_border_width: int = 2
+    color_adjustment: ColorAdjustment = field(default_factory=ColorAdjustment)
+    file_color_adjustments: Mapping[Path, Mapping[str, float]] = field(
+        default_factory=dict
+    )
 
     def __post_init__(self) -> None:
         _validate_interval(self.default_interval, "The default interval")
@@ -92,6 +134,192 @@ class MergeOptions:
             valid_modes = ", ".join(mode.value for mode in FitMode)
             raise MergeError(f"Fit mode must be one of: {valid_modes}.") from exc
         object.__setattr__(self, "fit_mode", fit_mode)
+        if self.encoder_preset is not None and self.encoder_preset not in ENCODING_PRESETS:
+            choices = ", ".join(ENCODING_PRESETS)
+            raise MergeError(f"Encoding preset must be one of: {choices}.")
+        if self.bitrate is not None and (
+            not isinstance(self.bitrate, str)
+            or re.fullmatch(
+                r"(?:[1-9]\d*(?:\.\d+)?|0?\.\d+)[kKmMgG]?",
+                self.bitrate,
+            )
+            is None
+        ):
+            raise MergeError(
+                "Bitrate must be a positive number optionally followed by "
+                "k, M, or G (for example 5M)."
+            )
+        if self.metadata_title is not None and (
+            not isinstance(self.metadata_title, str) or "\0" in self.metadata_title
+        ):
+            raise MergeError("Metadata title must be text without null characters.")
+        if self.pip_mode and self.split_screen:
+            raise MergeError(
+                "Picture-in-picture mode cannot be combined with split-screen."
+            )
+        if self.pip_mode and self.input_order is not None:
+            raise MergeError(
+                "Input order cannot be used with picture-in-picture mode; "
+                "the first input is the background and the second is the overlay."
+            )
+        if not self.pip_mode and (
+            self.pip_position is not None
+            or self.pip_size is not None
+            or self.pip_opacity != 1.0
+            or self.pip_border_color is not None
+            or self.pip_border_width != 2
+        ):
+            raise MergeError(
+                "Picture-in-picture options require picture-in-picture mode."
+            )
+        if self.pip_position is not None and (
+            not isinstance(self.pip_position, (tuple, list))
+            or len(self.pip_position) != 2
+            or any(
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+                or value % 2
+                for value in self.pip_position
+            )
+        ):
+            raise MergeError(
+                "Picture-in-picture position must use nonnegative even pixel coordinates."
+            )
+        if self.pip_position is not None:
+            object.__setattr__(self, "pip_position", tuple(self.pip_position))
+        if self.pip_size is not None and (
+            not isinstance(self.pip_size, (tuple, list))
+            or len(self.pip_size) != 2
+            or any(
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 2
+                or value % 2
+                for value in self.pip_size
+            )
+        ):
+            raise MergeError(
+                "Picture-in-picture size must use positive even pixel dimensions."
+            )
+        if self.pip_size is not None:
+            object.__setattr__(self, "pip_size", tuple(self.pip_size))
+        if (
+            not isinstance(self.pip_opacity, (int, float))
+            or isinstance(self.pip_opacity, bool)
+            or not math.isfinite(self.pip_opacity)
+            or not 0 <= self.pip_opacity <= 1
+        ):
+            raise MergeError("Picture-in-picture opacity must be between 0 and 1.")
+        if self.pip_border_color is not None and re.fullmatch(
+            r"(?:[A-Za-z]+|#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?)",
+            self.pip_border_color,
+        ) is None:
+            raise MergeError(
+                "Picture-in-picture border color must be a color name or hex value."
+            )
+        if (
+            not isinstance(self.pip_border_width, int)
+            or isinstance(self.pip_border_width, bool)
+            or self.pip_border_width < 1
+            or self.pip_border_width % 2
+        ):
+            raise MergeError(
+                "Picture-in-picture border width must be a positive even pixel value."
+            )
+        if not isinstance(self.color_adjustment, ColorAdjustment):
+            raise MergeError("Global color adjustment must be a ColorAdjustment.")
+        _validate_color_adjustment(self.color_adjustment)
+        normalized_colors: dict[Path, Mapping[str, float]] = {}
+        for path, values in self.file_color_adjustments.items():
+            resolved_path = Path(path).expanduser().resolve()
+            if resolved_path in normalized_colors:
+                raise MergeError(
+                    f"Per-video color adjustments were specified more than once for '{path}'."
+                )
+            normalized_values: dict[str, float] = {}
+            for name, value in values.items():
+                if name not in {"brightness", "contrast", "saturation", "gamma", "hue"}:
+                    raise MergeError(f"Unknown color adjustment '{name}'.")
+                _validate_color_value(name, value)
+                normalized_values[name] = float(value)
+            normalized_colors[resolved_path] = MappingProxyType(normalized_values)
+        object.__setattr__(
+            self,
+            "file_color_adjustments",
+            MappingProxyType(normalized_colors),
+        )
+        if self.split_grid is not None:
+            if (
+                not isinstance(self.split_grid, (tuple, list))
+                or len(self.split_grid) != 2
+                or any(
+                    not isinstance(value, int)
+                    or isinstance(value, bool)
+                    or value <= 0
+                    for value in self.split_grid
+                )
+            ):
+                raise MergeError(
+                    "Split grid must contain positive integer columns and rows."
+                )
+            object.__setattr__(self, "split_grid", tuple(self.split_grid))
+        if (
+            not isinstance(self.split_gap, int)
+            or isinstance(self.split_gap, bool)
+            or self.split_gap < 0
+            or self.split_gap % 2
+        ):
+            raise MergeError("Split-screen gap must be a nonnegative even pixel value.")
+        if self.split_gap and not self.split_screen:
+            raise MergeError("Split-screen gap requires split-screen mode.")
+        normalized_positions: dict[Path, tuple[int, int]] = {}
+        for path, position in self.split_positions.items():
+            resolved_path = Path(path).expanduser().resolve()
+            if (
+                not isinstance(position, (tuple, list))
+                or len(position) != 2
+                or any(
+                    not isinstance(value, int)
+                    or isinstance(value, bool)
+                    or value < 1
+                    for value in position
+                )
+            ):
+                raise MergeError(
+                    f"Split-screen position for '{path}' must use positive "
+                    "one-based row and column values."
+                )
+            if resolved_path in normalized_positions:
+                raise MergeError(
+                    f"A split-screen position was specified more than once "
+                    f"for '{path}'."
+                )
+            normalized_positions[resolved_path] = tuple(position)
+        if normalized_positions and not self.split_screen:
+            raise MergeError("Split-screen positions require split-screen mode.")
+        object.__setattr__(
+            self,
+            "split_positions",
+            MappingProxyType(normalized_positions),
+        )
+        if self.input_order is not None:
+            if (
+                not isinstance(self.input_order, (tuple, list))
+                or not self.input_order
+                or any(
+                    not isinstance(value, int)
+                    or isinstance(value, bool)
+                    or value < 1
+                    for value in self.input_order
+                )
+            ):
+                raise MergeError(
+                    "Input order must contain positive one-based input numbers."
+                )
+            if len(set(self.input_order)) != len(self.input_order):
+                raise MergeError("Input order cannot contain duplicates.")
+            object.__setattr__(self, "input_order", tuple(self.input_order))
         try:
             strategy = InterleaveStrategy(self.strategy)
         except (TypeError, ValueError) as exc:
@@ -198,6 +426,176 @@ class MergeOptions:
         ):
             raise MergeError("Background audio options require an audio source.")
 
+    def resolved_split_grid(
+        self,
+        input_count: int,
+        width: int,
+        height: int,
+        gap: int | None = None,
+    ) -> tuple[int, int]:
+        if input_count < 1:
+            raise MergeError("Split-screen layout requires at least one input.")
+        effective_gap = self.split_gap if gap is None else gap
+        if self.split_grid is not None:
+            columns, rows = self.split_grid
+            if columns * rows < input_count:
+                raise MergeError(
+                    f"Split grid {columns}x{rows} cannot fit {input_count} videos."
+                )
+        else:
+            layouts = [
+                (
+                    columns,
+                    math.ceil(input_count / columns),
+                )
+                for columns in range(1, input_count + 1)
+            ]
+            columns, rows = min(
+                layouts,
+                key=lambda layout: (
+                    abs(
+                        math.log(
+                            width
+                            * layout[1]
+                            / (height * layout[0])
+                        )
+                    )
+                    + (layout[0] * layout[1] - input_count) * 0.4,
+                    layout[0] * layout[1] - input_count,
+                    layout[0],
+                ),
+            )
+            if self.split_positions:
+                columns = max(
+                    columns,
+                    max(position[1] for position in self.split_positions.values()),
+                )
+                rows = max(
+                    rows,
+                    max(position[0] for position in self.split_positions.values()),
+                )
+                if columns * rows < input_count:
+                    rows = math.ceil(input_count / columns)
+        if (
+            width - effective_gap * (columns - 1) < columns * 2
+            or height - effective_gap * (rows - 1) < rows * 2
+        ):
+            raise MergeError(
+                f"Grid {columns}x{rows} with a {effective_gap}-pixel gap is too "
+                f"dense for output resolution {width}x{height}."
+            )
+        for path, (row, column) in self.split_positions.items():
+            if row > rows or column > columns:
+                raise MergeError(
+                    f"Split-screen position for '{path}' ({row},{column}) is "
+                    f"outside the {columns}x{rows} grid."
+                )
+        return columns, rows
+
+    def resolved_input_order(self, input_count: int) -> tuple[int, ...]:
+        order = self.input_order or tuple(range(1, input_count + 1))
+        if len(order) != input_count or set(order) != set(
+            range(1, input_count + 1)
+        ):
+            raise MergeError(
+                "Input order must list every input number exactly once "
+                f"from 1 to {input_count}."
+            )
+        return tuple(input_number - 1 for input_number in order)
+
+    def resolved_color_adjustments(
+        self,
+        inputs: Sequence[Path],
+    ) -> tuple[ColorAdjustment, ...]:
+        input_paths = [Path(path).expanduser().resolve() for path in inputs]
+        unknown = set(self.file_color_adjustments) - set(input_paths)
+        if unknown:
+            names = ", ".join(str(path) for path in sorted(unknown))
+            raise MergeError(
+                f"Color adjustment specified for input not provided: {names}."
+            )
+        return tuple(
+            ColorAdjustment(
+                **{
+                    name: values.get(name, getattr(self.color_adjustment, name))
+                    for name in (
+                        "brightness",
+                        "contrast",
+                        "saturation",
+                        "gamma",
+                        "hue",
+                    )
+                }
+            )
+            for path in input_paths
+            for values in (self.file_color_adjustments.get(path, {}),)
+        )
+
+    def resolved_split_positions(
+        self,
+        inputs: Sequence[Path],
+        grid: tuple[int, int],
+    ) -> tuple[tuple[int, int], ...]:
+        columns, rows = grid
+        input_paths = [Path(path).expanduser().resolve() for path in inputs]
+        unknown = set(self.split_positions) - set(input_paths)
+        if unknown:
+            names = ", ".join(str(path) for path in sorted(unknown))
+            raise MergeError(
+                f"Split-screen position specified for input not provided: {names}."
+            )
+        order = tuple(
+            input_index + 1
+            for input_index in self.resolved_input_order(len(input_paths))
+        )
+        if any(input_paths.count(path) > 1 for path in self.split_positions):
+            repeated = next(
+                path for path in self.split_positions if input_paths.count(path) > 1
+            )
+            raise MergeError(
+                f"Cannot position '{repeated}' because it appears more than once "
+                "in the input list."
+            )
+
+        positions: list[tuple[int, int] | None] = [None] * len(input_paths)
+        occupied: dict[tuple[int, int], Path] = {}
+        for index, path in enumerate(input_paths):
+            position = self.split_positions.get(path)
+            if position is None:
+                continue
+            row, column = position
+            if row > rows or column > columns:
+                raise MergeError(
+                    f"Split-screen position for '{path}' ({row},{column}) is "
+                    f"outside the {columns}x{rows} grid."
+                )
+            cell = (row - 1, column - 1)
+            if cell in occupied:
+                raise MergeError(
+                    f"Split-screen position ({row},{column}) is assigned to both "
+                    f"'{occupied[cell]}' and '{path}'."
+                )
+            occupied[cell] = path
+            positions[index] = cell
+
+        available = (
+            (row, column)
+            for row in range(rows)
+            for column in range(columns)
+            if (row, column) not in occupied
+        )
+        for input_number in order:
+            index = input_number - 1
+            if positions[index] is None:
+                try:
+                    positions[index] = next(available)
+                except StopIteration as exc:
+                    raise MergeError(
+                        f"Split grid {columns}x{rows} cannot fit "
+                        f"{len(input_paths)} videos."
+                    ) from exc
+        return tuple(position for position in positions if position is not None)
+
 
 def _validate_interval(interval: float, description: str) -> None:
     if not isinstance(interval, (int, float)) or isinstance(interval, bool):
@@ -249,6 +647,31 @@ def _validate_resolution(resolution: object) -> tuple[int, int]:
             "(at least 2 pixels)."
         )
     return resolution[0], resolution[1]
+
+
+def _validate_color_adjustment(adjustment: ColorAdjustment) -> None:
+    for name in ("brightness", "contrast", "saturation", "gamma", "hue"):
+        _validate_color_value(name, getattr(adjustment, name))
+
+
+def _validate_color_value(name: str, value: float) -> None:
+    bounds = {
+        "brightness": (-1.0, 1.0),
+        "contrast": (0.0, 3.0),
+        "saturation": (0.0, 3.0),
+        "gamma": (0.1, 10.0),
+        "hue": (-180.0, 180.0),
+    }
+    low, high = bounds[name]
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+        or not low <= value <= high
+    ):
+        raise MergeError(
+            f"{name.capitalize()} must be between {low:g} and {high:g}."
+        )
 
 
 def _validate_fade(duration: float, description: str) -> None:

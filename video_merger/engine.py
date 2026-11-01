@@ -43,6 +43,18 @@ class VideoMerger:
     ) -> None:
         if len(inputs) < 2:
             raise MergeError("Provide at least two input videos.")
+        if self.options.pip_mode and len(inputs) != 2:
+            raise MergeError(
+                "Picture-in-picture mode requires exactly two input videos."
+            )
+        if self.options.pip_mode and schedule is not None:
+            raise MergeError(
+                "Picture-in-picture mode cannot be combined with a supplied schedule."
+            )
+        if schedule is not None and self.options.input_order is not None:
+            raise MergeError(
+                "Input order cannot be combined with a supplied schedule."
+            )
 
         resolved_inputs = [Path(path).expanduser().resolve() for path in inputs]
         output = Path(output).expanduser().resolve()
@@ -84,7 +96,21 @@ class VideoMerger:
             except MediaError as exc:
                 raise MergeError(str(exc)) from exc
 
-        if schedule is None:
+        if self.options.split_screen:
+            unmatched_speeds = set(self.options.file_speeds) - set(resolved_inputs)
+            if unmatched_speeds:
+                unmatched = ", ".join(
+                    str(path) for path in sorted(unmatched_speeds)
+                )
+                raise MergeError(f"Speed specified for input not provided: {unmatched}.")
+        elif self.options.pip_mode:
+            unmatched_speeds = set(self.options.file_speeds) - set(resolved_inputs)
+            if unmatched_speeds:
+                unmatched = ", ".join(
+                    str(path) for path in sorted(unmatched_speeds)
+                )
+                raise MergeError(f"Speed specified for input not provided: {unmatched}.")
+        elif schedule is None:
             input_paths = set(resolved_inputs)
             unmatched_paths = set(self.options.file_intervals) - input_paths
             if unmatched_paths:
@@ -114,7 +140,25 @@ class VideoMerger:
         except MediaError as exc:
             raise MergeError(str(exc)) from exc
 
-        if schedule is None:
+        color_adjustments = self.options.resolved_color_adjustments(resolved_inputs)
+        if self.options.split_screen:
+            per_video_speeds = [
+                self.options.file_speeds.get(path, self.options.default_speed)
+                for path in resolved_inputs
+            ]
+            segments: list[Segment] = []
+            total_duration = max(
+                video.duration / speed
+                for video, speed in zip(videos, per_video_speeds)
+            )
+        elif self.options.pip_mode:
+            per_video_speeds = [
+                self.options.file_speeds.get(path, self.options.default_speed)
+                for path in resolved_inputs
+            ]
+            segments = []
+            total_duration = videos[0].duration / per_video_speeds[0]
+        elif schedule is None:
             per_video_intervals = [
                 self.options.file_intervals.get(path, self.options.default_interval)
                 for path in resolved_inputs
@@ -136,10 +180,16 @@ class VideoMerger:
                 per_video_speeds,
                 self.options.strategy,
                 per_video_weights,
+                source_order=self.options.resolved_input_order(len(videos)),
             )
         else:
             segments = validate_schedule(videos, schedule)
-        if export_plan is not None:
+            per_video_speeds = []
+        if (
+            export_plan is not None
+            and not self.options.split_screen
+            and not self.options.pip_mode
+        ):
             save_schedule_plan(
                 export_plan,
                 resolved_inputs,
@@ -147,7 +197,8 @@ class VideoMerger:
                 overwrite=self.options.overwrite,
                 output=output,
             )
-        total_duration = sum(segment.output_duration for segment in segments)
+        if not self.options.split_screen and not self.options.pip_mode:
+            total_duration = sum(segment.output_duration for segment in segments)
         width, height = self.options.resolution or (
             max(2, videos[0].width - videos[0].width % 2),
             max(2, videos[0].height - videos[0].height % 2),
@@ -156,6 +207,32 @@ class VideoMerger:
             scale = min(1.0, 480 / max(width, height))
             width = max(2, int(width * scale) - int(width * scale) % 2)
             height = max(2, int(height * scale) - int(height * scale) % 2)
+        split_grid = None
+        split_positions = None
+        if self.options.split_screen:
+            split_grid = self.options.resolved_split_grid(
+                len(videos),
+                width,
+                height,
+                self.options.split_gap,
+            )
+            split_positions = self.options.resolved_split_positions(
+                resolved_inputs,
+                split_grid,
+            )
+        if self.options.pip_mode:
+            pip_width, pip_height = self.options.pip_size or (
+                max(2, (width // 4) // 2 * 2),
+                max(2, (height // 4) // 2 * 2),
+            )
+            pip_x, pip_y = self.options.pip_position or (
+                max(0, width - pip_width - 16),
+                max(0, height - pip_height - 16),
+            )
+            if pip_x + pip_width > width or pip_y + pip_height > height:
+                raise MergeError(
+                    "Picture-in-picture overlay must fit within the output dimensions."
+                )
         audio_track_index = (
             len(resolved_inputs)
             if audio_track is not None and not self.options.no_audio
@@ -180,6 +257,21 @@ class VideoMerger:
             audio_fade_out=self.options.audio_fade_out,
             audio_delay=self.options.audio_delay,
             fit_mode=self.options.fit_mode,
+            split_grid=split_grid,
+            video_speeds=(
+                per_video_speeds
+                if self.options.split_screen or self.options.pip_mode
+                else None
+            ),
+            split_gap=self.options.split_gap,
+            split_positions=split_positions,
+            pip_mode=self.options.pip_mode,
+            pip_size=self.options.pip_size,
+            pip_position=self.options.pip_position,
+            pip_opacity=self.options.pip_opacity,
+            pip_border_color=self.options.pip_border_color,
+            pip_border_width=self.options.pip_border_width,
+            color_adjustments=color_adjustments,
         )
 
         temporary_output: Path | None = None
@@ -210,27 +302,42 @@ class VideoMerger:
                 "warning",
                 "-y",
             ]
-            for path in resolved_inputs:
+            for input_index, path in enumerate(resolved_inputs):
+                if (
+                    self.options.split_screen
+                    and videos[input_index].duration / per_video_speeds[input_index]
+                    < total_duration
+                ) or (self.options.pip_mode and input_index == 1):
+                    command.extend(["-stream_loop", "-1"])
                 command.extend(["-i", str(path)])
             if audio_track is not None and include_audio:
                 command.extend(["-stream_loop", "-1", "-i", str(audio_track)])
             command.extend(["-filter_complex_script", str(filter_path), "-map", "[outv]"])
             if include_audio:
                 command.extend(["-map", "[outa]"])
+            if self.options.split_screen or self.options.pip_mode:
+                command.extend(["-t", f"{total_duration:.9f}"])
             command.extend(
                 [
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "ultrafast" if self.options.preview else "veryfast",
-                    "-crf",
-                    "32" if self.options.preview else "20",
+                    self.options.encoder_preset
+                    or ("ultrafast" if self.options.preview else "veryfast"),
                 ]
             )
+            if self.options.bitrate is not None:
+                command.extend(["-b:v", self.options.bitrate])
+            else:
+                command.extend(
+                    ["-crf", "32" if self.options.preview else "20"]
+                )
             if include_audio:
                 command.extend(
                     ["-c:a", "aac", "-b:a", "96k" if self.options.preview else "192k"]
                 )
+            if self.options.metadata_title is not None:
+                command.extend(["-metadata", f"title={self.options.metadata_title}"])
             if output.suffix.lower() in {
                 ".mp4",
                 ".m4v",
@@ -388,6 +495,10 @@ def merge_videos(
     file_speeds: Mapping[Path, float] | None = None,
     strategy: InterleaveStrategy | str = InterleaveStrategy.ROUND_ROBIN,
     file_weights: Mapping[Path, float] | None = None,
+    input_order: Sequence[int] | None = None,
+    encoder_preset: str | None = None,
+    bitrate: str | None = None,
+    metadata_title: str | None = None,
     resolution: tuple[int, int] | None = None,
     fit_mode: FitMode | str = FitMode.PAD,
     log_callback: Callable[[str], None] | None = None,
@@ -402,6 +513,10 @@ def merge_videos(
         file_speeds=file_speeds or {},
         strategy=strategy,
         file_weights=file_weights or {},
+        input_order=input_order,
+        encoder_preset=encoder_preset,
+        bitrate=bitrate,
+        metadata_title=metadata_title,
         resolution=resolution,
         fit_mode=fit_mode,
         audio_track=audio_track,

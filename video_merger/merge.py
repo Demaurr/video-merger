@@ -8,6 +8,7 @@ from video_merger.engine import (
 from video_merger.filters import _filter_graph as _filter_graph
 from video_merger.models import (
     AudioMode,
+    ColorAdjustment,
     FitMode,
     InterleaveStrategy,
     MergeError,
@@ -21,6 +22,7 @@ from video_merger.scheduler import build_schedule
 
 __all__ = [
     "AudioMode",
+    "ColorAdjustment",
     "FitMode",
     "InterleaveStrategy",
     "MergeError",

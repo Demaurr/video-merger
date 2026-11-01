@@ -2,6 +2,7 @@
 
 from video_merger.merge import (
     AudioMode,
+    ColorAdjustment,
     FitMode,
     MergeError,
     MergeOptions,
@@ -11,6 +12,7 @@ from video_merger.merge import (
 
 __all__ = [
     "AudioMode",
+    "ColorAdjustment",
     "FitMode",
     "MergeError",
     "MergeOptions",

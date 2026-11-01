@@ -1,8 +1,8 @@
 # Video Merger
 
-A small command-line tool that interleaves sections from two or more videos.
-It uses FFmpeg for media probing, decoding, filtering, and encoding; Python
-packages are not required.
+A small command-line tool that interleaves sections from videos or combines
+them into a split-screen layout. It uses FFmpeg for media probing, decoding,
+filtering, and encoding; Python packages are not required.
 
 ## Requirements
 
@@ -95,7 +95,156 @@ In this example, `third.mkv` uses the default 2-second interval. File names
 with spaces or `=` characters can be provided in quotes; the interval is
 separated from the file name by the final `=`.
 
-Choose how sections are ordered with `--strategy`:
+Use split-screen mode to show all inputs at once instead of interleaving
+sections:
+
+```powershell
+python -m video_merger --split --output split.mp4 first.mp4 second.mp4 third.mp4
+python -m video_merger --grid 2x2 --output split.mp4 `
+  first.mp4 second.mp4 third.mp4 fourth.mp4
+```
+
+Without `--grid`, the tool chooses a compact grid based on the output shape
+and number of videos. Videos fill positions left-to-right, then top-to-bottom;
+unused cells remain black. `--grid COLUMNSxROWS` selects a custom grid and
+also enables split-screen mode. The grid must have enough cells for every
+input. Each video keeps playing in its own tile. Shorter videos repeat from
+the beginning until the longest effective video duration ends the output;
+`--speed` and `--file-speed` affect those effective durations. `--fit`,
+`--resolution`, and `--preview` apply to the tiles and final output.
+Split-screen mode defaults to `--fit crop` so tiles fill their cells without
+black letterboxing; specify `--fit pad` to preserve the entire source image
+with letterboxing, or `--fit stretch` to fill each tile without preserving
+aspect ratio. Regular interleaving mode continues to default to `pad`.
+
+There is no gap between tiles by default. Set an even-numbered pixel gutter
+with `--gap`:
+
+```powershell
+python -m video_merger --grid 3x1 --gap 8 --output split.mp4 `
+  first.mp4 second.mp4 third.mp4
+```
+
+Choose a video's one-based row and column with repeatable `--position` options.
+Any videos without an explicit position are placed in input order into the
+remaining cells:
+
+```powershell
+python -m video_merger --grid 2x2 `
+  --position "third.mp4=1,1" `
+  --position "first.mp4=2,2" `
+  --output split.mp4 first.mp4 second.mp4 third.mp4 fourth.mp4
+```
+
+Use `--order` to choose the order of inputs for a regular merge, or which input
+fills each unassigned split-screen cell. The list uses one-based input numbers
+and must include every input exactly once. For example, `--order 2,3,1` puts
+the second input first, then the third, then the first. Explicit `--position`
+values keep their assigned cells; the order controls placement of the remaining
+videos:
+
+```powershell
+python -m video_merger --grid 3x1 --order 2,3,1 `
+  --output split.mp4 first.mp4 second.mp4 third.mp4
+```
+
+Positions must refer to input videos, fit within the selected grid, and not
+overlap. If no grid is supplied, explicit positions expand the automatically
+chosen grid when necessary. Repeated input paths cannot be explicitly
+positioned because a path-based position would be ambiguous. The gap must be
+a nonnegative even number of pixels; values that leave less than a two-pixel
+tile are rejected.
+
+For regular merges, `--order` controls the input traversal order used by the
+selected section strategy. It cannot be combined with `--import-plan`, which
+already fixes the source ordering.
+
+Split-screen output mixes audio from every input that has an audio stream by
+default. `--audio-from-video` selects one input video's audio instead of that
+mix by default; `--audio-mode mix` mixes the selected audio source on top of
+all input audio. Use `--no-audio` to disable audio entirely. Existing volume
+and fade options continue to apply. Section intervals, trims, interleaving
+strategies, weights, and schedule-plan import or export options do not apply
+in split-screen mode and are ignored.
+
+## Picture-in-picture and color correction
+
+Use `--pip` with exactly two videos to place the second video over the first.
+The first video is the background and determines the output duration; the
+second loops as needed. By default, the overlay is one quarter of the output
+width and height, positioned in the bottom-right with a 16-pixel margin:
+
+```powershell
+python -m video_merger --pip `
+  --pip-position 24,24 `
+  --pip-size 320x180 `
+  --pip-opacity 0.8 `
+  --pip-border white `
+  --pip-border-width 4 `
+  --output pip.mp4 background.mp4 overlay.mp4
+```
+
+Position and size are specified in output pixels. Coordinates must be
+nonnegative even numbers, dimensions must be positive even numbers, and the
+overlay must fit within the output. Opacity ranges from 0 (transparent) to 1
+(opaque); the optional border accepts a color name or a six/eight-digit hex
+color and requires a positive even width. Use `--no-pip` to turn off a
+picture-in-picture setting loaded from a profile. Picture-in-picture cannot be
+combined with split-screen or schedule-plan options. The normal audio controls
+still apply; by default, the first video's audio is used, and the overlay's
+audio is not mixed automatically.
+
+Adjust brightness, contrast, saturation, gamma, and hue globally with
+`--brightness`, `--contrast`, `--saturation`, `--gamma`, and `--hue`.
+Brightness ranges from -1 to 1; contrast and saturation from 0 to 3; gamma
+from 0.1 to 10; hue from -180 to 180 degrees. Repeat `--file-color` to override
+individual values for specific videos. Unspecified per-video values inherit
+the global setting:
+
+```powershell
+python -m video_merger --brightness 0.05 --contrast 1.1 `
+  --file-color "first.mp4=saturation:0.8,hue:15" `
+  --file-color "second.mp4=gamma:1.2" `
+  --output corrected.mp4 first.mp4 second.mp4
+```
+
+Color adjustments apply to each source before composition, including in
+picture-in-picture and split-screen modes. All settings are range-checked;
+unknown adjustment names, duplicate keys, and per-video paths not included in
+the inputs are rejected.
+
+## Encoding and metadata
+
+The output uses the H.264 `veryfast` preset and CRF quality 20 by default.
+Choose an encoder speed/efficiency tradeoff with `--preset`; faster presets
+encode more quickly, while slower presets can improve compression. Available
+presets range from `ultrafast` to `placebo`:
+
+```powershell
+python -m video_merger --preset fast --output merged.mp4 first.mp4 second.mp4
+```
+
+Set a target video bitrate with `--bitrate`, using FFmpeg-style values such as
+`5M` or `5000k`. When set, bitrate encoding replaces CRF quality encoding:
+the selected bitrate is a target, so actual output bitrate and file size can
+vary with content and container overhead.
+
+```powershell
+python -m video_merger --bitrate 5M --output merged.mp4 first.mp4 second.mp4
+```
+
+Add a title to the output container metadata with `--metadata-title`:
+
+```powershell
+python -m video_merger --metadata-title "Holiday highlights" `
+  --output merged.mp4 first.mp4 second.mp4
+```
+
+Preview output continues to use the `ultrafast` preset and CRF 32 by default;
+an explicitly selected preset is honored, and `--bitrate` replaces its CRF
+setting as well.
+
+Choose how sections are selected with `--strategy`:
 
 - `round-robin` (default) alternates sections between inputs.
 - `random` randomly chooses the next input while using every input section once.
@@ -207,6 +356,35 @@ syntax errors that happen before the log path is safely initialized, failures
 to open the log itself, and unexpected programming exceptions may only appear
 on stderr or as a traceback. The log file's directory must already exist, and
 the log path must not match an input or output file.
+
+Save frequently used options as a named JSON profile in `config/`, then load
+them with `--profile`:
+
+```powershell
+python -m video_merger --save-profile portrait `
+  --interval 1.5 --resolution 1080x1920 --fit crop
+python -m video_merger --profile portrait first.mp4 second.mp4
+```
+
+Saving a profile creates `config/` if needed and exits without starting a
+merge. Profiles store the effective settings, including input paths and an
+optional `log_file`. You can edit the JSON file directly; for example:
+
+```json
+{
+  "interval": 1.5,
+  "fit": "crop",
+  "resolution": "1080x1920",
+  "log_file": "merger.log"
+}
+```
+
+Options explicitly supplied on the command line override the profile. Use
+`--no-preview`, `--no-overwrite`, or `--with-audio` to turn off those profile
+settings. A command-line `--log-file FILE` replaces the profile's log file
+destination; logging continues to append to the selected file. Profile names
+may contain letters, numbers, underscores, and hyphens.
+
 The tool rejects schedules that would create more than 10,000 sections.
 During encoding, the CLI reports progress, elapsed output time, and FFmpeg's
 encoding speed in the terminal.

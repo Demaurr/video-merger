@@ -25,9 +25,26 @@ def build_schedule(
     speeds: float | Sequence[float] = 1.0,
     strategy: InterleaveStrategy | str = InterleaveStrategy.ROUND_ROBIN,
     weights: Sequence[float] | None = None,
+    source_order: Sequence[int] | None = None,
 ) -> list[Segment]:
     if len(videos) < 2:
         raise MergeError("Provide at least two input videos.")
+    if source_order is None:
+        per_video_order = list(range(len(videos)))
+    else:
+        per_video_order = list(source_order)
+        if (
+            len(per_video_order) != len(videos)
+            or any(
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                for index in per_video_order
+            )
+            or set(per_video_order) != set(range(len(videos)))
+        ):
+            raise MergeError(
+                "Input order must list every input number exactly once."
+            )
     try:
         strategy = InterleaveStrategy(strategy)
     except (TypeError, ValueError) as exc:
@@ -124,28 +141,35 @@ def build_schedule(
     if strategy is InterleaveStrategy.ROUND_ROBIN:
         round_count = max(len(sections) for sections in per_video_segments)
         for round_index in range(round_count):
-            for source_index, (sections, speed) in enumerate(
-                zip(per_video_segments, per_video_speeds)
-            ):
+            for source_index in per_video_order:
+                sections = per_video_segments[source_index]
                 if round_index < len(sections):
                     start, duration = sections[round_index]
                     segments.append(
-                        Segment(source_index, start, duration, speed=speed)
+                        Segment(
+                            source_index,
+                            start,
+                            duration,
+                            speed=per_video_speeds[source_index],
+                        )
                     )
     elif strategy is InterleaveStrategy.SEQUENTIAL:
-        for source_index, (sections, speed) in enumerate(
-            zip(per_video_segments, per_video_speeds)
-        ):
+        for source_index in per_video_order:
+            sections = per_video_segments[source_index]
             segments.extend(
-                Segment(source_index, start, duration, speed=speed)
+                Segment(
+                    source_index,
+                    start,
+                    duration,
+                    speed=per_video_speeds[source_index],
+                )
                 for start, duration in sections
             )
     elif strategy is InterleaveStrategy.RANDOM:
         cursors = [0] * len(videos)
         active_sources = [
-            source_index
-            for source_index, sections in enumerate(per_video_segments)
-            if sections
+            source_index for source_index in per_video_order
+            if per_video_segments[source_index]
         ]
         while active_sources:
             source_index = random.choice(active_sources)
@@ -178,7 +202,12 @@ def build_schedule(
             target_duration * (weight / total_weight)
             for weight in normalized_weights
         ]
-        remaining_quotas[-1] = target_duration - math.fsum(remaining_quotas[:-1])
+        quota_source_order = per_video_order
+        remaining_quotas[quota_source_order[-1]] = target_duration - math.fsum(
+            quota
+            for source_index, quota in enumerate(remaining_quotas)
+            if source_index != quota_source_order[-1]
+        )
         if any(
             not math.isfinite(quota) or quota <= 0
             for quota in remaining_quotas
@@ -194,9 +223,8 @@ def build_schedule(
                     f"(maximum {MAX_SEGMENTS}); increase the interval."
                 )
             active_sources = [
-                source_index
-                for source_index, quota in enumerate(remaining_quotas)
-                if quota > 0
+                source_index for source_index in per_video_order
+                if remaining_quotas[source_index] > 0
             ]
             source_index = random.choices(
                 active_sources,
