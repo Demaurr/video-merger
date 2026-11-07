@@ -186,6 +186,49 @@ class WindowTests(unittest.TestCase):
         pump(100)
         self.assertEqual(cancelled, [True])
 
+    def test_pip_roles_assign_swap_and_tags(self) -> None:
+        window = self.make_window()
+        a, b = window.inputs
+        window._pip_assign(b, "main")  # b becomes background, a the overlay
+        self.assertEqual(window.mode, "pip")
+        self.assertEqual((window.state["pip_main"], window.state["pip_overlay"]), (str(b), str(a)))
+        pump(300)
+        self.assertIn("Background", window.list.item(1).text())
+        self.assertIn("Overlay", window.list.item(0).text())
+        self.assertEqual(window.pip_main.currentData(), str(b))
+        window._pip_assign(None, "swap")
+        pump(300)
+        self.assertEqual((window.state["pip_main"], window.state["pip_overlay"]), (str(a), str(b)))
+        job = window._checked_job()
+        self.assertEqual(job.inputs, [a, b])
+
+    def test_split_defaults_to_crop_until_user_chooses(self) -> None:
+        window = self.make_window()
+        window._mode_changed("split")
+        self.assertEqual(window.state["fit"], "crop")
+        window._mode_changed("interleave")
+        self.assertEqual(window.state["fit"], "pad")
+        window._fit_touched = True
+        window._mode_changed("split")
+        self.assertEqual(window.state["fit"], "pad")
+
+    def test_cli_profile_export_import_round_trip(self) -> None:
+        from video_merger.gui.cli_profile import load_cli_profile, save_cli_profile
+
+        cwd = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, cwd)
+        window = self.make_window()
+        window._range_added(0.5, 2.0)
+        window.state["interval"] = "1.5"
+        save_cli_profile("gui_rt", window.inputs, window.state, window.file_settings)
+        session = load_cli_profile("gui_rt")
+        other = self.make_window()
+        other._load_session(session.inputs, session.state, session.file_settings)
+        pump(300)
+        self.assertEqual(other.state["interval"], "1.5")
+        self.assertEqual(other.file_settings[str(window.selected)]["trim"], "0.5:2")
+
     def test_seekbar_drag_selects_and_click_seeks(self) -> None:
         from PySide6.QtCore import QEvent, QPointF, Qt
         from PySide6.QtGui import QMouseEvent

@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -53,6 +54,7 @@ from video_merger.desktop.options import (
     save_desktop_profile,
 )
 from video_merger.gui import theme
+from video_merger.gui.cli_profile import list_cli_profiles, load_cli_profile, save_cli_profile
 from video_merger.gui.job import (
     PIP_PRESETS,
     CutClip,
@@ -160,6 +162,7 @@ class MainWindow(QMainWindow):
         self.cuts: list[CutClip] = []
         self.cut_index = -1
         self.cut_mode = False
+        self._fit_touched = False
         self._schedule_key: object = None
         self._loading = False
         self._setters: dict[str, Callable[[Any], None]] = {}
@@ -195,6 +198,8 @@ class MainWindow(QMainWindow):
             (None, None, None),
             ("Open profile…", "Ctrl+Shift+O", self._open_profile),
             ("Save profile…", QKeySequence.Save, self._save_profile),
+            ("Import CLI profile…", None, self._import_cli_profile),
+            ("Export as CLI profile…", None, self._export_cli_profile),
             (None, None, None),
             ("Reset everything", None, self._reset),
             ("Quit", QKeySequence.Quit, self.close),
@@ -294,6 +299,8 @@ class MainWindow(QMainWindow):
         self.list.currentItemChanged.connect(self._selection_changed)
         self.list.filesDropped.connect(self._add_paths)
         self.list.orderChanged.connect(self._order_changed)
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._list_menu)
 
         self.empty_state = QLabel("Drop videos here\nor use Add videos")
         self.empty_state.setAlignment(Qt.AlignCenter)
@@ -361,7 +368,14 @@ class MainWindow(QMainWindow):
         ll = QVBoxLayout(layout_page)
         ll.setContentsMargins(0, 0, 0, 0)
         self.layout_heading = heading("Layout")
-        ll.addWidget(self.layout_heading)
+        head = QHBoxLayout()
+        head.addWidget(self.layout_heading)
+        head.addStretch(1)
+        self.canvas_swap = QPushButton("⇄ Swap background and overlay")
+        self.canvas_swap.setObjectName("flat")
+        self.canvas_swap.clicked.connect(self._pip_swap)
+        head.addWidget(self.canvas_swap)
+        ll.addLayout(head)
         self.layout_preview = LayoutPreview()
         self.layout_preview.overlayMoved.connect(self._pip_dragged)
         ll.addWidget(self.layout_preview, 1)
@@ -777,8 +791,10 @@ class MainWindow(QMainWindow):
         form.addRow("Orientation", self.orientation)
         self.res_custom_label = QLabel("Size")
         form.addRow(self.res_custom_label, self.res_custom)
-        form.addRow("Fit", self.combo("fit", [("Pad (letterbox)", "pad"), ("Crop to fill", "crop"),
-                                              ("Stretch", "stretch")]))
+        self.fit_combo = self.combo("fit", [("Pad (letterbox)", "pad"), ("Crop to fill", "crop"),
+                                            ("Stretch", "stretch")])
+        self.fit_combo.activated.connect(lambda _i: setattr(self, "_fit_touched", True))
+        form.addRow("Fit", self.fit_combo)
         layout.addLayout(form)
         layout.addWidget(heading("Fades"))
         form = _form()
@@ -896,6 +912,11 @@ class MainWindow(QMainWindow):
         if not self.cut_mode:
             self.state["mode"] = mode
         self.mode_stack.setCurrentIndex(MODE_PAGES.index(mode))
+        if not self._fit_touched:  # like the CLI, split screen fills tiles by default
+            wanted = "crop" if mode == "split" else "pad"
+            if self.state["fit"] != wanted:
+                self.state["fit"] = wanted
+                self._quiet(lambda: self._quiet_set("fit", wanted))
         if self.cut_mode:
             self.player.set_add_label("Add to cut list", "Append the selected section to the "
                                       "cut list, or drag the selection onto the strip")
@@ -977,7 +998,7 @@ class MainWindow(QMainWindow):
             meta = "Reading…"
         else:
             meta = f"{fmt_time(info.duration)} · {info.width}×{info.height}"
-        item.setText(f"{index + 1}  {path.name}\n{meta}")
+        item.setText(f"{index + 1}  {path.name}{self._role_tag(path)}\n{meta}")
         item.setToolTip(str(path) + (f"\n{error}" if error else ""))
         item.setSizeHint(QSize(0, 62))
         item.setIcon(QIcon(self._thumb_icon(index, path)))
@@ -1072,11 +1093,7 @@ class MainWindow(QMainWindow):
         info = self.infos.get(path)
         index = self.inputs.index(path) + 1
         self.clip_title.setText(f"{index}. {path.name}")
-        self.clip_meta.setText(self.errors.get(path) or (
-            f"{fmt_time(info.duration)} · {info.width}×{info.height}" +
-            (f" · {info.fps:g} fps" if info.fps else "") +
-            f" · {info.video_codec}" + ("" if info.has_audio else " · no audio")
-            if info else "Reading file…"))
+        self.clip_meta.setText(self.errors.get(path) or self._meta_text(info))
         settings = self.file_settings.setdefault(str(path), dict(DEFAULT_FILE_SETTINGS))
         self._loading = True
         try:
@@ -1385,6 +1402,82 @@ class MainWindow(QMainWindow):
         return (main.width, main.height) if main else (1280, 720)
 
     # ------------------------------------------------------------ PiP
+    def _role_tag(self, path: Path) -> str:
+        if self.mode != "pip" or len(self.inputs) < 2:
+            return ""
+        try:
+            main, overlay = pip_inputs(self.inputs, self.state)
+        except MergeError:
+            return ""
+        return "   ▣ Background" if path == main else "   ◧ Overlay" if path == overlay else ""
+
+    def _restyle_items(self) -> None:
+        for index, path in enumerate(self.inputs):
+            item = self.list.item(index)
+            if item is not None:
+                self._style_item(item, index, path)
+
+    @staticmethod
+    def _meta_text(info: VideoInfo | None) -> str:
+        if info is None:
+            return "Reading file…"
+        first = [fmt_time(info.duration), f"{info.width}×{info.height}"]
+        if info.fps:
+            first.append(f"{info.fps:g} fps")
+        first.append(info.video_codec)
+        second = [f"audio {info.audio_codec}" if info.has_audio else "no audio"]
+        if info.file_size_bytes:
+            second.append(f"{info.file_size_bytes / 1_000_000:.1f} MB")
+        if info.bitrate:
+            second.append(f"{info.bitrate / 1_000_000:.1f} Mbps")
+        return " · ".join(first) + "\n" + " · ".join(second)
+
+    def _list_menu(self, pos) -> None:
+        item = self.list.itemAt(pos)
+        if item is None:
+            return
+        path = Path(item.data(Qt.UserRole))
+        menu = QMenu(self)
+        can_pip = len(self.inputs) >= 2
+        background = menu.addAction("Use as picture-in-picture background")
+        overlay = menu.addAction("Use as picture-in-picture overlay")
+        swap = menu.addAction("Swap background and overlay")
+        for action in (background, overlay, swap):
+            action.setEnabled(can_pip)
+        menu.addSeparator()
+        remove = menu.addAction("Remove")
+        chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+        if chosen is background:
+            self._pip_assign(path, "main")
+        elif chosen is overlay:
+            self._pip_assign(path, "overlay")
+        elif chosen is swap:
+            self._pip_assign(None, "swap")
+        elif chosen is remove:
+            self.list.setCurrentItem(item)
+            self._remove_selected()
+
+    def _pip_assign(self, path: Path | None, role: str) -> None:
+        try:
+            main, overlay = (str(p) for p in pip_inputs(self.inputs, self.state))
+        except MergeError:
+            return
+        if role == "swap":
+            main, overlay = overlay, main
+        elif role == "main":
+            if str(path) == overlay:
+                overlay = main
+            main = str(path)
+        else:
+            if str(path) == main:
+                main = overlay
+            overlay = str(path)
+        self.state["pip_main"], self.state["pip_overlay"] = main, overlay
+        self.mode_switch.setCurrent("pip")
+        self._mode_changed("pip")
+        self._apply_pip_preset()
+        self._schedule_refresh()
+
     def _pip_swap(self) -> None:
         main, overlay = self.pip_main.currentIndex(), self.pip_overlay.currentIndex()
         self.pip_main.setCurrentIndex(overlay)
@@ -1494,6 +1587,8 @@ class MainWindow(QMainWindow):
         self.common_form.setRowVisible(0, mode != "cuts")
         self._refresh_cuts()
         self.layout_heading.setText("LAYOUT" if mode == "split" else "PICTURE IN PICTURE")
+        self.canvas_swap.setVisible(mode == "pip")
+        self._restyle_items()
         self.shuffle_button.setVisible(self.state["strategy"] == "random" and mode == "interleave")
         self._sync_clip_visibility(mode)
         self._sync_choices()
@@ -1839,6 +1934,44 @@ class MainWindow(QMainWindow):
             return
         self._load_session(inputs, state, file_settings)
         self._log(f"Loaded profile: {chosen}")
+
+    def _export_cli_profile(self) -> None:
+        name, ok = QInputDialog.getText(
+            self, "Export CLI profile",
+            "Profile name (saved as config/NAME.json, usable with --profile NAME):")
+        if not ok or not name.strip():
+            return
+        try:
+            path = save_cli_profile(name.strip(), self.inputs, self.state, self.file_settings,
+                                    self.cuts, self.cut_mode)
+        except MergeError as exc:
+            QMessageBox.warning(self, "Export CLI profile", str(exc))
+            return
+        self.status.setText(f"Saved {path} — run: video-merger --profile {name.strip()}")
+        self._log(f"Saved CLI profile: {path}")
+
+    def _import_cli_profile(self) -> None:
+        names = list_cli_profiles()
+        if not names:
+            QMessageBox.information(self, "Import CLI profile",
+                                    "No profiles found in the config folder.")
+            return
+        name, ok = QInputDialog.getItem(self, "Import CLI profile", "Profile:", names, 0, False)
+        if not ok:
+            return
+        try:
+            session = load_cli_profile(name)
+        except MergeError as exc:
+            QMessageBox.warning(self, "Import CLI profile", str(exc))
+            return
+        self._fit_touched = True
+        self._load_session(session.inputs, session.state, session.file_settings)
+        if session.cuts:
+            self.cuts, self.cut_index = session.cuts, 0
+            self.mode_switch.setCurrent("cuts")
+            self._mode_changed("cuts")
+            self._after_cuts_changed()
+        self._log(f"Imported CLI profile: {name}")
 
     def _load_session(self, inputs: list[Path], state: dict[str, Any],
                       file_settings: dict[str, dict[str, Any]]) -> None:

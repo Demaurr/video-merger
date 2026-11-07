@@ -52,6 +52,13 @@ into collapsible *Advanced* sections. The footer reports problems live,
 cancelled while running. Profiles use the same format as the Tk app, so they
 open in either. `Ctrl+Enter` renders and `Ctrl+L` toggles the log.
 
+In picture-in-picture mode the Merge tab picks which two videos are the
+background and the overlay from the whole list. You can also right-click any
+video to use it as the background or overlay, swap the two (button above the
+canvas), and drag the overlay to position it. File > Export as CLI profile
+writes `config/NAME.json` for `video-merger --profile NAME`, and Import CLI
+profile loads one back into the app.
+
 ## Desktop tester (Tkinter, legacy)
 
 The desktop tester provides a native window for organizing inputs, adjusting
