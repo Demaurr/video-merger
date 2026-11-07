@@ -1089,6 +1089,49 @@ def _format_video_info(info: VideoInfo) -> str:
     )
 
 
+def _format_color_adjustment(adjustment: ColorAdjustment) -> str:
+    return (
+        "Color adjustment: "
+        f"brightness={adjustment.brightness:g}, "
+        f"contrast={adjustment.contrast:g}, "
+        f"saturation={adjustment.saturation:g}, "
+        f"gamma={adjustment.gamma:g}, hue={adjustment.hue:g}"
+    )
+
+
+def _format_output_settings(
+    options: MergeOptions,
+    *,
+    default_audio_source: str = "input clip audio",
+) -> list[str]:
+    preset = options.encoder_preset or (
+        "ultrafast" if options.preview else "veryfast"
+    )
+    quality = (
+        f"target bitrate {options.bitrate}"
+        if options.bitrate is not None
+        else f"CRF {32 if options.preview else 20}"
+    )
+    audio_source = options.audio_track or options.audio_from_video
+    return [
+        f"Encoding preset: {preset}",
+        f"Video quality: {quality}",
+        f"Metadata title: {options.metadata_title or 'not set'}",
+        f"Audio: {'disabled' if options.no_audio else options.audio_mode.value}",
+        f"Audio source: {audio_source or default_audio_source}",
+        f"Master audio volume: {options.audio_volume:g}",
+        f"Background audio volume: {options.background_audio_volume:g}",
+        f"Background audio start: {options.audio_start:g} seconds",
+        f"Background audio delay: {options.audio_delay:g} seconds",
+        f"Background audio fade-in: {options.audio_fade_in:g} seconds",
+        f"Background audio fade-out: {options.audio_fade_out:g} seconds",
+        f"Final fade-in: {options.fade_in:g} seconds",
+        f"Final fade-out: {options.fade_out:g} seconds",
+        f"Render mode: {'preview' if options.preview else 'full'}",
+        f"Overwrite existing output: {'yes' if options.overwrite else 'no'}",
+    ]
+
+
 def _merge_options(
     args: argparse.Namespace,
     file_intervals: dict[Path, float],
@@ -1221,6 +1264,7 @@ def _format_merge_info(
         videos = [probe_video(path, options.ffprobe) for path in inputs]
     except MediaError as exc:
         raise MergeError(str(exc)) from exc
+    color_adjustments = options.resolved_color_adjustments(inputs)
 
     if options.pip_mode:
         if len(inputs) != 2:
@@ -1244,18 +1288,12 @@ def _format_merge_info(
                 2,
                 int(output_height * scale) - int(output_height * scale) % 2,
             )
-        pip_width, pip_height = options.pip_size or (
-            max(2, (output_width // 4) // 2 * 2),
-            max(2, (output_height // 4) // 2 * 2),
-        )
-        pip_x, pip_y = options.pip_position or (
-            max(0, output_width - pip_width - 16),
-            max(0, output_height - pip_height - 16),
-        )
-        if pip_x + pip_width > output_width or pip_y + pip_height > output_height:
-            raise MergeError(
-                "Picture-in-picture overlay must fit within the output dimensions."
+        (pip_width, pip_height), (pip_x, pip_y), border_width = (
+            options.resolved_pip_geometry(
+                (videos[1].width, videos[1].height),
+                (output_width, output_height),
             )
+        )
         output = Path(args.output).expanduser().resolve()
         if options.preview:
             output = _preview_output_path(output)
@@ -1264,20 +1302,37 @@ def _format_merge_info(
             for path in inputs
         ):
             raise MergeError("The output path must be different from every input path.")
-        return "\n".join(
+        lines = ["Picture-in-picture merge plan (no output will be created):"]
+        for index, (video, speed, adjustment, role) in enumerate(
+            zip(videos, speeds, color_adjustments, ("Background", "Overlay")),
+            start=1,
+        ):
+            lines.extend(
+                [
+                    "",
+                    f"{role} (input {index}):",
+                    _format_video_info(video),
+                    f"Playback speed: {speed:g}x",
+                    _format_color_adjustment(adjustment),
+                ]
+            )
+        lines.extend(
             [
-                "Picture-in-picture merge plan (no output will be created):",
-                f"Background: {inputs[0]}",
-                f"Overlay: {inputs[1]}",
+                "",
+                "Merge settings:",
                 f"Overlay geometry: {pip_width}x{pip_height} at {pip_x},{pip_y}",
+                f"Overlay margin: {options.pip_margin if options.pip_margin is not None else 'aspect-based default'}",
                 f"Overlay opacity: {options.pip_opacity:g}",
                 f"Overlay border: {options.pip_border_color or 'none'}",
+                f"Overlay border width: {border_width}px",
                 f"Output resolution: {output_width}x{output_height}",
                 f"Expected duration: {_format_duration(videos[0].duration / speeds[0])}",
                 f"Fit mode: {options.fit_mode.value}",
                 f"Output file: {output}",
+                *_format_output_settings(options),
             ]
         )
+        return "\n".join(lines)
 
     if options.split_screen:
         speeds = [
@@ -1327,21 +1382,6 @@ def _format_merge_info(
             options.split_gap,
         )
         positions = options.resolved_split_positions(inputs, (columns, rows))
-        if any(
-            os.path.normcase(str(path)) == os.path.normcase(str(output))
-            for path in inputs
-        ):
-            raise MergeError("The output path must be different from every input path.")
-        if not output.suffix:
-            raise MergeError("The output path must include a file extension.")
-        if not output.parent.is_dir():
-            raise MergeError(f"Output directory does not exist: '{output.parent}'.")
-        if output.exists() and not options.overwrite:
-            raise MergeError(
-                f"Output already exists: '{output}'. Use --overwrite to replace it."
-            )
-        if shutil.which(options.ffmpeg) is None:
-            raise MergeError(f"FFmpeg executable not found: '{options.ffmpeg}'.")
         lines = [
             "Split-screen merge plan (no output will be created):",
             "",
@@ -1351,8 +1391,8 @@ def _format_merge_info(
                 f"gap {options.split_gap}px"
             ),
         ]
-        for index, (info, speed, position) in enumerate(
-            zip(videos, speeds, positions)
+        for index, (info, speed, position, adjustment) in enumerate(
+            zip(videos, speeds, positions, color_adjustments)
         ):
             row, column = position
             lines.extend(
@@ -1361,6 +1401,7 @@ def _format_merge_info(
                     f"Input {index + 1} (row {row + 1}, column {column + 1}):",
                     _format_video_info(info),
                     f"Playback speed: {speed:g}x",
+                    _format_color_adjustment(adjustment),
                     f"Repeat: {'yes' if info.duration / speed < total_duration else 'no'}",
                     *(
                         ["Position: explicitly selected"]
@@ -1376,16 +1417,11 @@ def _format_merge_info(
                 f"Expected duration: {_format_duration(total_duration)}",
                 f"Output resolution: {output_width}x{output_height}",
                 f"Fit mode: {options.fit_mode.value}",
-                "Audio: "
-                f"{'disabled' if options.no_audio else options.audio_mode.value}",
-                (
-                    f"Audio source: {audio_source}"
-                    if audio_source is not None
-                    else f"Audio source: first input ({inputs[0]})"
-                ),
-                f"Final fade-in: {options.fade_in:g} seconds",
-                f"Final fade-out: {options.fade_out:g} seconds",
                 f"Output file: {output}",
+                *_format_output_settings(
+                    options,
+                    default_audio_source=f"all input audio (mix; first input {inputs[0]})",
+                ),
                 *(
                     ["Ignored in split mode: section intervals, trims, weights, "
                      "interleaving strategy, and schedule plans."]
@@ -1448,21 +1484,6 @@ def _format_merge_info(
     output = Path(args.output).expanduser().resolve()
     if options.preview:
         output = _preview_output_path(output)
-    if any(
-        os.path.normcase(str(path)) == os.path.normcase(str(output))
-        for path in inputs
-    ):
-        raise MergeError("The output path must be different from every input path.")
-    if not output.suffix:
-        raise MergeError("The output path must include a file extension.")
-    if not output.parent.is_dir():
-        raise MergeError(f"Output directory does not exist: '{output.parent}'.")
-    if output.exists() and not options.overwrite:
-        raise MergeError(
-            f"Output already exists: '{output}'. Use --overwrite to replace it."
-        )
-    if shutil.which(options.ffmpeg) is None:
-        raise MergeError(f"FFmpeg executable not found: '{options.ffmpeg}'.")
     if export_plan is not None:
         save_schedule_plan(
             export_plan,
@@ -1480,14 +1501,17 @@ def _format_merge_info(
             else "Merge plan (no output will be created):"
         )
     ]
-    for index, (info, interval, trim, speed, weight) in enumerate(
-        zip(videos, intervals, trims, speeds, weights),
+    for index, (info, interval, trim, speed, weight, adjustment) in enumerate(
+        zip(videos, intervals, trims, speeds, weights, color_adjustments),
         start=1,
     ):
-        input_details = [_format_video_info(info)]
+        input_details = [
+            _format_video_info(info),
+            _format_color_adjustment(adjustment),
+        ]
         if schedule_override is not None:
             input_details.append(
-                "Sections in imported schedule: "
+                "Sections in resolved schedule: "
                 f"{sum(segment.source_index == index - 1 for segment in segments)}"
             )
         else:
@@ -1545,23 +1569,17 @@ def _format_merge_info(
                 if args.import_plan is not None
                 else [f"Interleaving strategy: {options.strategy.value}"]
             ),
+            "Input order: "
+            + ",".join(
+                str(index + 1)
+                for index in options.resolved_input_order(len(inputs))
+            ),
             f"Sections: {len(segments)}",
             f"Expected duration: {_format_duration(total_duration)}",
             f"Output resolution: {output_width}x{output_height}",
             f"Fit mode: {options.fit_mode.value}",
-            f"Audio: {'disabled' if options.no_audio else options.audio_mode.value}",
-            f"Audio source: {audio_source if audio_source else 'input clip audio'}",
-            f"Background audio start: {options.audio_start:g} seconds",
-            f"Background audio volume: {options.background_audio_volume:g}",
-            f"Background audio delay: {options.audio_delay:g} seconds",
-            f"Background audio fade-in: {options.audio_fade_in:g} seconds",
-            f"Background audio fade-out: {options.audio_fade_out:g} seconds",
-            f"Master audio volume: {options.audio_volume:g}",
-            f"Final fade-in: {options.fade_in:g} seconds",
-            f"Final fade-out: {options.fade_out:g} seconds",
-            f"Render mode: {'preview' if options.preview else 'full'}",
             f"Output file: {output}",
-            f"Overwrite existing output: {'yes' if options.overwrite else 'no'}",
+            *_format_output_settings(options),
             *(
                 [f"Exported schedule: {export_plan}"]
                 if export_plan is not None

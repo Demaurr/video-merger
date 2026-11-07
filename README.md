@@ -31,6 +31,43 @@ You can also run the project without installing it:
 python -m video_merger --interval 2 --output merged.mp4 first.mp4 second.mov third.mkv
 ```
 
+## Desktop tester
+
+The desktop tester provides a native window for organizing inputs, adjusting
+merge settings, saving reusable profiles, and rendering without entering CLI
+commands. It uses the same Python merge API as the command line and does not
+add any Python dependencies. Tkinter must be included with your Python
+installation, and FFmpeg/ffprobe must be available on `PATH`.
+
+Run it from the project directory:
+
+```powershell
+py -m video_merger.desktop.main
+```
+
+The workspace has a Merge layout canvas with visible Interleave, Split screen,
+and Picture in picture mode selectors. Split mode previews the chosen grid;
+drag a video tile to another cell to set its row and column automatically,
+including swapping with an occupied tile. PiP mode previews the background and
+overlay; drag the overlay to set its output coordinates, or drag its lower-right
+handle to resize it while preserving its aspect ratio. Split mode also offers
+automatic or custom grid sizing, output resolution presets, and landscape,
+portrait, square, or source orientation. PiP lets you choose which input is
+main and which is the overlay; grid presets, PiP corner presets, and an opacity
+slider avoid typing common values. Split and PiP previews show extracted video
+frames when FFmpeg can decode them. The Source video tab provides frame
+stepping, timeline scrubbing, and exact timestamp entry. Mark included start
+and end points below the frame-step controls, then add one or more trim ranges
+for each input.
+Interleave mode shows a duration-scaled section timeline; drag sections to
+change their render order. It updates when the trims, intervals, speeds, or
+input order change. Reorder inputs by dragging them in the list.
+Settings live in a panel to the right; the Clip, Layout, Audio, Color, and
+Output sections include per-video and global options. Desktop profiles save
+the input order and settings under `config/desktop_profiles/`. Rendering runs
+in the background and reports progress, log output, and errors. The current
+merger API does not provide a safe render-cancellation operation.
+
 Inspect one video without merging it:
 
 ```powershell

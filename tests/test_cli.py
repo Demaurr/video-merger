@@ -308,8 +308,106 @@ class CliIntervalTests(unittest.TestCase):
         self.assertIn("Fit mode: crop", report)
         self.assertIn("Repeat: yes", report)
         self.assertIn("Position: explicitly selected", report)
-        self.assertIn("Audio source: first input", report)
-        self.assertIn("Ignored in split mode", report)
+        self.assertIn("Encoding preset: ultrafast", report)
+        self.assertIn("Color adjustment: brightness=0, contrast=1", report)
+        self.assertIn("Audio source: all input audio", report)
+
+    def test_pip_info_reports_resolved_geometry_and_render_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            background = root / "background.mp4"
+            overlay = root / "overlay.mp4"
+            output_path = root / "pip.mp4"
+            background.touch()
+            overlay.touch()
+            output = io.StringIO()
+            infos = [
+                VideoInfo(background, 10, 1280, 720, True, 30, "h264", "aac"),
+                VideoInfo(overlay, 5, 640, 360, True, 30, "h264", "aac"),
+            ]
+            with (
+                patch("video_merger.cli.probe_video", side_effect=infos),
+                patch("video_merger.cli.shutil.which", return_value="ffmpeg"),
+                redirect_stdout(output),
+                redirect_stderr(io.StringIO()),
+            ):
+                result = main(
+                    [
+                        "--pip",
+                        "--pip-position",
+                        "16,18",
+                        "--pip-size",
+                        "320x240",
+                        "--pip-opacity",
+                        "0.7",
+                        "--pip-border",
+                        "white",
+                        "--pip-border-width",
+                        "4",
+                        "--preset",
+                        "fast",
+                        "--bitrate",
+                        "5M",
+                        "--metadata-title",
+                        "PiP",
+                        "--brightness",
+                        "0.2",
+                        "--output",
+                        str(output_path),
+                        str(background),
+                        str(overlay),
+                        "--info",
+                    ]
+                )
+
+        report = output.getvalue()
+        self.assertEqual(result, 0)
+        self.assertIn("Background (input 1)", report)
+        self.assertIn("Overlay (input 2)", report)
+        self.assertIn("Overlay geometry: 320x180 at 16,18", report)
+        self.assertIn("Overlay border width: 4px", report)
+        self.assertIn("Encoding preset: fast", report)
+        self.assertIn("Video quality: target bitrate 5M", report)
+        self.assertIn("Metadata title: PiP", report)
+        self.assertIn("Color adjustment: brightness=0.2", report)
+        self.assertIn("Audio source: input clip audio", report)
+        self.assertFalse(output_path.exists())
+
+    def test_info_does_not_require_renderable_output(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.mp4"
+            second = root / "second.mp4"
+            output_path = root / "existing-output.mp4"
+            first.touch()
+            second.touch()
+            output_path.touch()
+            output = io.StringIO()
+            infos = [
+                VideoInfo(first, 5, 640, 360, True),
+                VideoInfo(second, 4, 640, 360, True),
+            ]
+            with (
+                patch("video_merger.cli.probe_video", side_effect=infos),
+                patch("video_merger.cli.shutil.which", return_value=None),
+                redirect_stdout(output),
+                redirect_stderr(io.StringIO()),
+            ):
+                result = main(
+                    [
+                        "--output",
+                        str(output_path),
+                        str(first),
+                        str(second),
+                        "--info",
+                    ]
+                )
+            output_exists = output_path.exists()
+
+        self.assertEqual(result, 0)
+        self.assertIn("Merge plan (no output will be created)", output.getvalue())
+        self.assertIn(f"Output file: {output_path}", output.getvalue())
+        self.assertTrue(output_exists)
 
     def test_split_fit_can_be_overridden_to_pad(self) -> None:
         first = Path("first.mp4")
@@ -861,6 +959,16 @@ class CliIntervalTests(unittest.TestCase):
                 str(output_path),
                 "--resolution",
                 "1080x1920",
+                "--preset",
+                "fast",
+                "--bitrate",
+                "5M",
+                "--metadata-title",
+                "Inspection report",
+                "--brightness",
+                "0.2",
+                "--file-color",
+                f"{second}=saturation:1.2",
                 "--export-plan",
                 str(plan_path),
                 str(first),
@@ -899,6 +1007,14 @@ class CliIntervalTests(unittest.TestCase):
             self.assertIn("Expected duration:", report)
             self.assertIn("Audio: replace", report)
             self.assertIn(f"Audio source: {second}", report)
+            self.assertIn("Encoding preset: fast", report)
+            self.assertIn("Video quality: target bitrate 5M", report)
+            self.assertIn("Metadata title: Inspection report", report)
+            self.assertIn("Color adjustment: brightness=0.2", report)
+            self.assertIn(
+                "Color adjustment: brightness=0.2, contrast=1, saturation=1.2",
+                report,
+            )
             self.assertIn(f"Output file: {output_path}", report)
             self.assertIn(f"Exported schedule: {plan_path}", report)
             self.assertIn("Overwrite existing output: yes", report)
