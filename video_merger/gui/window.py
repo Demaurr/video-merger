@@ -163,6 +163,7 @@ class MainWindow(QMainWindow):
         self.cut_index = -1
         self.cut_mode = False
         self._fit_touched = False
+        self._manual_order = False
         self._schedule_key: object = None
         self._loading = False
         self._setters: dict[str, Callable[[Any], None]] = {}
@@ -354,13 +355,20 @@ class MainWindow(QMainWindow):
         sl.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
         row.addWidget(heading("Merge timeline"))
+        row.addWidget(hint("· drag a segment to move it"))
         row.addStretch(1)
+        self.reset_order_button = QPushButton("Edited by hand · Reset order")
+        self.reset_order_button.setObjectName("flat")
+        self.reset_order_button.clicked.connect(self._reshuffle)
+        self.reset_order_button.setVisible(False)
+        row.addWidget(self.reset_order_button)
         self.shuffle_button = QPushButton("Reshuffle")
         self.shuffle_button.setObjectName("flat")
         self.shuffle_button.clicked.connect(self._reshuffle)
         row.addWidget(self.shuffle_button)
         sl.addLayout(row)
         self.schedule_bar = ScheduleBar()
+        self.schedule_bar.reordered.connect(self._segment_moved)
         sl.addWidget(self.schedule_bar)
         sl.addStretch(1)
         # split / pip: layout canvas
@@ -1578,6 +1586,17 @@ class MainWindow(QMainWindow):
         self._schedule_key = None
         self._refresh()
 
+    def _segment_moved(self, source: int, target: int) -> None:
+        """Manual reorder of the merge timeline; the render uses this exact order."""
+        segments = list(self.schedule)
+        if not (0 <= source < len(segments) and 0 <= target < len(segments)):
+            return
+        segments.insert(target, segments.pop(source))
+        self.schedule = tuple(segments)
+        self._manual_order = True
+        self.schedule_bar.set_schedule(self.schedule, [p.name for p in self.inputs])
+        self.reset_order_button.setVisible(True)
+
     # =============================================================== refresh
     def _refresh(self) -> None:
         mode = self.mode
@@ -1688,6 +1707,8 @@ class MainWindow(QMainWindow):
     def _refresh_schedule(self, job: Job | None, problem: str) -> None:
         if job is None:
             self.schedule = ()
+            self._manual_order = False
+            self.reset_order_button.setVisible(False)
             self.schedule_bar.set_message(
                 problem if len(self.inputs) >= 2 else "Add two or more videos to see the merge timeline.")
             return
@@ -1702,12 +1723,15 @@ class MainWindow(QMainWindow):
             try:
                 self.schedule = interleave_schedule(job, self.infos)
                 self._schedule_key = key
+                self._manual_order = False
             except (MergeError, ValueError, OSError) as exc:
                 self.schedule = ()
+                self._manual_order = False
                 self._schedule_key = None
                 self.schedule_bar.set_message(str(exc))
                 return
         self.schedule_bar.set_schedule(self.schedule, [p.name for p in self.inputs])
+        self.reset_order_button.setVisible(self._manual_order)
 
     def _refresh_layout(self, job: Job | None, problem: str, mode: str) -> None:
         preview = self.layout_preview

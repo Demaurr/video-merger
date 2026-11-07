@@ -186,6 +186,63 @@ class WindowTests(unittest.TestCase):
         pump(100)
         self.assertEqual(cancelled, [True])
 
+    def test_timeline_manual_reorder_is_rendered_and_resets(self) -> None:
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from video_merger.gui.workers import RenderWorker
+        from video_merger.schedule_plan import load_schedule_plan
+
+        window = self.make_window()
+        window.state["interval"] = "1"
+        window._schedule_key = None
+        window._refresh()
+        original = list(window.schedule)
+        self.assertGreaterEqual(len(original), 4)
+
+        # Drag the first segment to the end with synthetic mouse events.
+        bar = window.schedule_bar
+        bar.resize(800, 60)
+        bar.grab()  # forces a paint so the segment rectangles exist
+        first, last = bar._rects[0][0], bar._rects[-1][0]
+
+        def send(kind, x, buttons):
+            point = QPointF(x, 10)
+            event = QMouseEvent(kind, point, point, Qt.LeftButton, buttons, Qt.NoModifier)
+            {QEvent.MouseButtonPress: bar.mousePressEvent,
+             QEvent.MouseMove: bar.mouseMoveEvent,
+             QEvent.MouseButtonRelease: bar.mouseReleaseEvent}[kind](event)
+
+        send(QEvent.MouseButtonPress, first.center().x(), Qt.LeftButton)
+        send(QEvent.MouseMove, last.right() - 1, Qt.LeftButton)
+        send(QEvent.MouseButtonRelease, last.right() - 1, Qt.NoButton)
+        moved = list(window.schedule)
+        self.assertEqual(moved, original[1:] + original[:1])
+        self.assertTrue(window.reset_order_button.isVisible() or window._manual_order)
+
+        window.state["brightness"] = "0.1"  # unrelated change keeps the manual order
+        window._refresh()
+        self.assertEqual(list(window.schedule), moved)
+
+        plan_path = self.dir / "manual-plan.json"
+        window.state.update(output=str(self.dir / "manual.mp4"), export_plan=str(plan_path),
+                            overwrite=True)
+        job = window._checked_job()
+        done = []
+        worker = RenderWorker(job, window.schedule)
+        worker.succeeded.connect(done.append)
+        worker.start()
+        for _ in range(300):
+            pump(100)
+            if done:
+                break
+        worker.wait()
+        self.assertTrue(done)
+        self.assertEqual(list(load_schedule_plan(plan_path).segments), moved)
+
+        window.state["interval"] = "2"  # a real settings change rebuilds the schedule
+        window._refresh()
+        self.assertFalse(window._manual_order)
+
     def test_pip_roles_assign_swap_and_tags(self) -> None:
         window = self.make_window()
         a, b = window.inputs

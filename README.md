@@ -52,6 +52,11 @@ into collapsible *Advanced* sections. The footer reports problems live,
 cancelled while running. Profiles use the same format as the Tk app, so they
 open in either. `Ctrl+Enter` renders and `Ctrl+L` toggles the log.
 
+In interleave mode the merge timeline is editable: drag any segment sideways to
+move it, and the render uses exactly that order (it is passed to the merger as an
+explicit schedule, so `Export plan` saves it too). The order resets when you
+change settings that affect the schedule, or press *Reset order*.
+
 In picture-in-picture mode the Merge tab picks which two videos are the
 background and the overlay from the whole list. You can also right-click any
 video to use it as the background or overlay, swap the two (button above the

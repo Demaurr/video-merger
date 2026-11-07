@@ -635,7 +635,13 @@ class CutStrip(QWidget):
 
 # ------------------------------------------------------------- schedule strip
 class ScheduleBar(QWidget):
-    """Shows the order the interleaved segments will appear in the output."""
+    """The order the interleaved segments will appear in the output.
+
+    Drag a segment sideways to move it; ``reordered(from, to)`` reports the
+    segment's index before and after the move.
+    """
+
+    reordered = Signal(int, int)
 
     def __init__(self) -> None:
         super().__init__()
@@ -645,6 +651,9 @@ class ScheduleBar(QWidget):
         self.names: list[str] = []
         self.message = ""
         self._rects: list[tuple[QRectF, int]] = []
+        self._press: tuple[int, float] | None = None
+        self._drag_x: float | None = None
+        self._target: int | None = None
 
     def set_schedule(self, segments: Sequence[Segment], names: Sequence[str]) -> None:
         self.segments, self.names, self.message = tuple(segments), list(names), ""
@@ -673,10 +682,20 @@ class ScheduleBar(QWidget):
         for index, seg in enumerate(self.segments):
             w = width * seg.output_duration / total
             rect = QRectF(x, 4, max(w, 1.0), 26)
-            p.setBrush(series_color(seg.source_index))
+            color = series_color(seg.source_index)
+            if self._press is not None and self._drag_x is not None and self._press[0] == index:
+                color.setAlpha(90)
+            p.setBrush(color)
             p.drawRect(rect.adjusted(0, 0, -0.6 if w > 3 else 0, 0))
             self._rects.append((rect, index))
             x += w
+        if self._target is not None:
+            if self._target < len(self._rects):
+                mark = self._rects[self._target][0].left()
+            else:
+                mark = self._rects[-1][0].right()
+            p.setPen(QPen(QColor(theme.TEXT), 3))
+            p.drawLine(QPointF(mark, 0), QPointF(mark, 33))
         p.setPen(QColor(theme.MUTED))
         p.setFont(QFont(self.font().family(), 9))
         p.drawText(QRectF(0, 34, width, 18), Qt.AlignLeft | Qt.AlignVCenter,
@@ -684,7 +703,47 @@ class ScheduleBar(QWidget):
         p.drawText(QRectF(0, 34, width, 18), Qt.AlignRight | Qt.AlignVCenter,
                    f"Output length {fmt_time(total)}")
 
+    def _index_at(self, x: float) -> int:
+        for rect, index in self._rects:
+            if rect.left() <= x < rect.right() + 0.6:
+                return index
+        return -1
+
+    def _insert_index(self, x: float) -> int:
+        for rect, index in self._rects:
+            if x < rect.center().x():
+                return index
+        return len(self._rects)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and event.position().y() <= 32:
+            index = self._index_at(event.position().x())
+            if index >= 0:
+                self._press = (index, event.position().x())
+
+    def mouseReleaseEvent(self, _event) -> None:
+        if self._press is not None and self._drag_x is not None and self._target is not None:
+            source = self._press[0]
+            target = self._target - 1 if self._target > source else self._target
+            if target != source:
+                self.reordered.emit(source, target)
+        self._press = self._drag_x = self._target = None
+        self.setCursor(Qt.ArrowCursor)
+        self.update()
+
     def mouseMoveEvent(self, event) -> None:
+        if self._press is not None and event.buttons() & Qt.LeftButton:
+            x = event.position().x()
+            if self._drag_x is not None or abs(x - self._press[1]) > 4:
+                self._drag_x = x
+                target = self._insert_index(x)
+                self._target = None if target in (self._press[0], self._press[0] + 1) else target
+                self.setCursor(Qt.ClosedHandCursor)
+                QToolTip.hideText()
+                self.update()
+            return
+        self.setCursor(Qt.OpenHandCursor if self._index_at(event.position().x()) >= 0
+                       and event.position().y() <= 32 else Qt.ArrowCursor)
         for rect, index in self._rects:
             if rect.contains(event.position()):
                 seg = self.segments[index]
