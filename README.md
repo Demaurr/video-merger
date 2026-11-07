@@ -31,7 +31,28 @@ You can also run the project without installing it:
 python -m video_merger --interval 2 --output merged.mp4 first.mp4 second.mov third.mkv
 ```
 
-## Desktop tester
+## Desktop app (PySide6)
+
+The modern desktop app lives in `video_merger.gui`. It needs PySide6 and
+FFmpeg/ffprobe on `PATH`:
+
+```powershell
+pip install -e ".[gui]"
+video-merger-gui          # or: py -m video_merger.gui
+```
+
+Add videos by dropping them anywhere in the window, then pick **Interleave**,
+**Split screen**, or **Picture in picture** at the top. The centre shows a real
+video player (Space play/pause, Left/Right frame step, `I`/`O` mark in/out, then
+*Keep range* to trim) and, below it, either the merge timeline or a layout
+canvas where the PiP overlay can be dragged. Settings are grouped into Merge,
+Clip (per video), Audio, Look, and Output tabs; rarely used options are tucked
+into collapsible *Advanced* sections. The footer reports problems live,
+**Details** shows the exact merge plan without rendering, and **Render** can be
+cancelled while running. Profiles use the same format as the Tk app, so they
+open in either. `Ctrl+Enter` renders and `Ctrl+L` toggles the log.
+
+## Desktop tester (Tkinter, legacy)
 
 The desktop tester provides a native window for organizing inputs, adjusting
 merge settings, saving reusable profiles, and rendering without entering CLI

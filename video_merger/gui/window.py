@@ -1,0 +1,1661 @@
+"""Main window of the PySide6 desktop application."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Callable
+
+from PySide6.QtCore import QRectF, QSettings, QSize, Qt, QThreadPool, QTimer, QUrl
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDesktopServices,
+    QIcon,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+    QShortcut,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QColorDialog,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from video_merger.desktop.options import (
+    DEFAULT_FILE_SETTINGS,
+    DEFAULT_STATE,
+    load_desktop_profile,
+    save_desktop_profile,
+)
+from video_merger.gui import theme
+from video_merger.gui.job import (
+    PIP_PRESETS,
+    Job,
+    check_job_files,
+    interleave_schedule,
+    pip_inputs,
+    prepare_job,
+    resolution_for,
+)
+from video_merger.gui.player import PlayerPane
+from video_merger.gui.widgets import (
+    VIDEO_EXTENSIONS,
+    Collapsible,
+    InputList,
+    LayoutPreview,
+    NumberSpin,
+    OptionalSpin,
+    ScheduleBar,
+    Segmented,
+    SliderSpin,
+    fmt_time,
+    heading,
+    hint,
+    series_color,
+)
+from video_merger.gui.workers import (
+    InspectWorker,
+    ProbeTask,
+    RenderWorker,
+    new_task_signals,
+)
+from video_merger.media import VideoInfo
+from video_merger.models import ENCODING_PRESETS, MergeError, Segment
+
+COLOR_LABELS = {
+    "brightness": ("Brightness", -1.0, 1.0, 0.01, 0.0),
+    "contrast": ("Contrast", 0.0, 2.0, 0.01, 1.0),
+    "saturation": ("Saturation", 0.0, 3.0, 0.01, 1.0),
+    "gamma": ("Gamma", 0.1, 10.0, 0.05, 1.0),
+    "hue": ("Hue", -180.0, 180.0, 1.0, 0.0),
+}
+RANGE_PATTERN = re.compile(r"\s*([^:]+)\s*:\s*([^:]+)\s*")
+
+
+def _form() -> QFormLayout:
+    form = QFormLayout()
+    form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+    form.setHorizontalSpacing(14)
+    form.setVerticalSpacing(10)
+    form.setContentsMargins(0, 0, 0, 0)
+    return form
+
+
+def _panel(widget: QWidget | None = None) -> QFrame:
+    frame = QFrame()
+    frame.setObjectName("panel")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(12, 10, 12, 10)
+    layout.setSpacing(8)
+    if widget is not None:
+        layout.addWidget(widget)
+    return frame
+
+
+def _scroll(content: QWidget) -> QScrollArea:
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+    area.setWidget(content)
+    return area
+
+
+def _page() -> tuple[QWidget, QVBoxLayout]:
+    page = QWidget()
+    layout = QVBoxLayout(page)
+    layout.setContentsMargins(4, 12, 10, 12)
+    layout.setSpacing(12)
+    return page, layout
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("Video Merger")
+        self.setAcceptDrops(True)
+        self.resize(1440, 880)
+        self.setMinimumSize(1100, 680)
+
+        self.state: dict[str, Any] = dict(DEFAULT_STATE)
+        self.inputs: list[Path] = []
+        self.file_settings: dict[str, dict[str, str]] = {}
+        self.infos: dict[Path, VideoInfo] = {}
+        self.errors: dict[Path, str] = {}
+        self.thumbs: dict[Path, QImage] = {}
+        self.selected: Path | None = None
+        self.schedule: tuple[Segment, ...] = ()
+        self._schedule_key: object = None
+        self._loading = False
+        self._setters: dict[str, Callable[[Any], None]] = {}
+        self._clip_setters: dict[str, Callable[[str], None]] = {}
+        self._render: RenderWorker | None = None
+        self._inspect: InspectWorker | None = None
+        self._pool = QThreadPool.globalInstance()
+        self._signals = new_task_signals()
+        self._signals.probed.connect(self._on_probed)
+        self._signals.probe_failed.connect(self._on_probe_failed)
+        self._signals.thumbnail.connect(self._on_thumbnail)
+        self.settings = QSettings()
+
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(120)
+        self._refresh_timer.timeout.connect(self._refresh)
+
+        self._build_menu()
+        self._build_ui()
+        self._build_shortcuts()
+        self._apply_state(self.state)
+        self._restore_geometry()
+        self._refresh()
+
+    # ================================================================== build
+    def _build_menu(self) -> None:
+        bar = self.menuBar()
+        file_menu = bar.addMenu("&File")
+        for text, shortcut, slot in (
+            ("Add videos…", QKeySequence.Open, self._add_files),
+            ("Add folder…", "Ctrl+Shift+F", self._add_folder),
+            (None, None, None),
+            ("Open profile…", "Ctrl+Shift+O", self._open_profile),
+            ("Save profile…", QKeySequence.Save, self._save_profile),
+            (None, None, None),
+            ("Reset everything", None, self._reset),
+            ("Quit", QKeySequence.Quit, self.close),
+        ):
+            if text is None:
+                file_menu.addSeparator()
+                continue
+            action = QAction(text, self)
+            if shortcut:
+                action.setShortcut(shortcut if isinstance(shortcut, QKeySequence.StandardKey)
+                                   else QKeySequence(shortcut))
+            action.triggered.connect(slot)
+            file_menu.addAction(action)
+        view = bar.addMenu("&View")
+        self.log_action = QAction("Show log", self, checkable=True)
+        self.log_action.setShortcut("Ctrl+L")
+        self.log_action.toggled.connect(lambda on: self.log_panel.setVisible(on))
+        view.addAction(self.log_action)
+
+    def _build_shortcuts(self) -> None:
+        def add(key: str, slot: Callable[[], None]) -> None:
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setContext(Qt.WindowShortcut)
+            shortcut.activated.connect(slot)
+
+        add("Space", self.player.toggle)
+        add("Left", lambda: self.player.step(-1))
+        add("Right", lambda: self.player.step(1))
+        add("I", self.player.set_in)
+        add("O", self.player.set_out)
+        add("Ctrl+Return", self._render_clicked)
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(14, 10, 14, 10)
+        outer.setSpacing(10)
+        self.setCentralWidget(root)
+
+        # Header: mode switch
+        header = QHBoxLayout()
+        title = QLabel("Video Merger")
+        title.setStyleSheet("font-size:16px;font-weight:700;")
+        self.mode_switch = Segmented(
+            [("interleave", "Interleave"), ("split", "Split screen"), ("pip", "Picture in picture")]
+        )
+        self.mode_switch.currentChanged.connect(self._mode_changed)
+        header.addWidget(title)
+        header.addSpacing(24)
+        header.addWidget(self.mode_switch)
+        header.addStretch(1)
+        self.summary = QLabel("")
+        self.summary.setObjectName("muted")
+        header.addWidget(self.summary)
+        outer.addLayout(header)
+
+        # Body
+        body = QSplitter(Qt.Horizontal)
+        body.setChildrenCollapsible(False)
+        body.addWidget(self._build_inputs())
+        body.addWidget(self._build_center())
+        body.addWidget(self._build_settings())
+        body.setStretchFactor(0, 0)
+        body.setStretchFactor(1, 1)
+        body.setStretchFactor(2, 0)
+        body.setSizes([270, 700, 400])
+        self.body_splitter = body
+
+        self.log_panel = QPlainTextEdit()
+        self.log_panel.setReadOnly(True)
+        self.log_panel.setMaximumBlockCount(5000)
+        self.log_panel.setFixedHeight(130)
+        self.log_panel.setStyleSheet("font-family:Consolas,monospace;font-size:12px;")
+        self.log_panel.setVisible(False)
+
+        outer.addWidget(body, 1)
+        outer.addWidget(self.log_panel)
+        outer.addLayout(self._build_footer())
+
+    # ---- left: inputs
+    def _build_inputs(self) -> QWidget:
+        wrapper = QWidget()
+        layout = QVBoxLayout(wrapper)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        top = QHBoxLayout()
+        top.addWidget(heading("Videos"))
+        top.addStretch(1)
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("muted")
+        top.addWidget(self.count_label)
+        layout.addLayout(top)
+
+        self.list = InputList()
+        self.list.setSpacing(0)
+        self.list.currentItemChanged.connect(self._selection_changed)
+        self.list.filesDropped.connect(self._add_paths)
+        self.list.orderChanged.connect(self._order_changed)
+
+        self.empty_state = QLabel("Drop videos here\nor use Add videos")
+        self.empty_state.setAlignment(Qt.AlignCenter)
+        self.empty_state.setObjectName("muted")
+        stack = QStackedWidget()
+        stack.addWidget(self.empty_state)
+        stack.addWidget(self.list)
+        self.list_stack = stack
+        layout.addWidget(_panel(stack), 1)
+
+        buttons = QHBoxLayout()
+        add = QPushButton("Add videos")
+        add.clicked.connect(self._add_files)
+        folder = QPushButton("Folder")
+        folder.clicked.connect(self._add_folder)
+        buttons.addWidget(add, 1)
+        buttons.addWidget(folder)
+        layout.addLayout(buttons)
+        tools = QHBoxLayout()
+        self.up_button = self._icon_button("↑", "Move up", lambda: self._move_selected(-1))
+        self.down_button = self._icon_button("↓", "Move down", lambda: self._move_selected(1))
+        self.remove_button = self._icon_button("Remove", "Remove selected video", self._remove_selected)
+        tools.addWidget(self.up_button)
+        tools.addWidget(self.down_button)
+        tools.addStretch(1)
+        tools.addWidget(self.remove_button)
+        layout.addLayout(tools)
+        wrapper.setMinimumWidth(240)
+        return wrapper
+
+    @staticmethod
+    def _icon_button(text: str, tip: str, slot: Callable[[], None]) -> QPushButton:
+        button = QPushButton(text)
+        button.setObjectName("flat")
+        button.setToolTip(tip)
+        button.clicked.connect(slot)
+        return button
+
+    # ---- center: preview + timeline/layout
+    def _build_center(self) -> QWidget:
+        splitter = QSplitter(Qt.Vertical)
+        splitter.setChildrenCollapsible(False)
+        self.player = PlayerPane()
+        self.player.rangeAdded.connect(self._range_added)
+        splitter.addWidget(_panel(self.player))
+
+        self.bottom_stack = QStackedWidget()
+        # interleave: schedule strip
+        schedule_page = QWidget()
+        sl = QVBoxLayout(schedule_page)
+        sl.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        row.addWidget(heading("Merge timeline"))
+        row.addStretch(1)
+        self.shuffle_button = QPushButton("Reshuffle")
+        self.shuffle_button.setObjectName("flat")
+        self.shuffle_button.clicked.connect(self._reshuffle)
+        row.addWidget(self.shuffle_button)
+        sl.addLayout(row)
+        self.schedule_bar = ScheduleBar()
+        sl.addWidget(self.schedule_bar)
+        sl.addStretch(1)
+        # split / pip: layout canvas
+        layout_page = QWidget()
+        ll = QVBoxLayout(layout_page)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.layout_heading = heading("Layout")
+        ll.addWidget(self.layout_heading)
+        self.layout_preview = LayoutPreview()
+        self.layout_preview.overlayMoved.connect(self._pip_dragged)
+        ll.addWidget(self.layout_preview, 1)
+        self.bottom_stack.addWidget(schedule_page)
+        self.bottom_stack.addWidget(layout_page)
+        splitter.addWidget(_panel(self.bottom_stack))
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([520, 190])
+        self.center_splitter = splitter
+        return splitter
+
+    # ---- right: settings
+    def _build_settings(self) -> QWidget:
+        tabs = QTabWidget()
+        tabs.setDocumentMode(True)
+        tabs.setMinimumWidth(380)
+        tabs.setUsesScrollButtons(False)
+        tabs.addTab(_scroll(self._tab_merge()), "Merge")
+        tabs.addTab(_scroll(self._tab_clip()), "Clip")
+        tabs.addTab(_scroll(self._tab_audio()), "Audio")
+        tabs.addTab(_scroll(self._tab_look()), "Look")
+        tabs.addTab(_scroll(self._tab_output()), "Output")
+        self.tabs = tabs
+        return tabs
+
+    # ------------------------------------------------------------- binding
+    def _bind(self, key: str, signal, getter: Callable[[], Any],
+              setter: Callable[[Any], None]) -> None:
+        def changed(*_args: Any) -> None:
+            if self._loading:
+                return
+            self.state[key] = getter()
+            self._after_change(key)
+
+        signal.connect(changed)
+        self._setters[key] = setter
+
+    def num(self, key: str, low: float, high: float, step: float = 1.0, decimals: int = 2,
+            suffix: str = "") -> NumberSpin:
+        spin = NumberSpin(low, high, step, decimals, suffix)
+        self._bind(key, spin.valueChanged, lambda: f"{spin.value():g}",
+                   lambda v: spin.setValue(float(v or DEFAULT_STATE.get(key) or 0)))
+        return spin
+
+    def slider(self, key: str, low: float, high: float, step: float, decimals: int,
+               default: float, suffix: str = "") -> SliderSpin:
+        widget = SliderSpin(low, high, step, decimals, default, suffix)
+        self._bind(key, widget.valueChanged, lambda: f"{widget.value():g}",
+                   lambda v: widget.setValue(float(v or default)))
+        return widget
+
+    def combo(self, key: str, items: list[tuple[str, str]]) -> QComboBox:
+        box = QComboBox()
+        for label, data in items:
+            box.addItem(label, data)
+
+        def setter(value: Any) -> None:
+            index = box.findData(value)
+            box.setCurrentIndex(index if index >= 0 else 0)
+
+        self._bind(key, box.currentIndexChanged, lambda: box.currentData() or "", setter)
+        return box
+
+    def check(self, key: str, label: str) -> QCheckBox:
+        box = QCheckBox(label)
+        self._bind(key, box.toggled, box.isChecked, lambda v: box.setChecked(bool(v)))
+        return box
+
+    def line(self, key: str, placeholder: str = "") -> QLineEdit:
+        edit = QLineEdit()
+        edit.setPlaceholderText(placeholder)
+        self._bind(key, edit.textChanged, lambda: edit.text().strip(),
+                   lambda v: edit.setText(str(v)))
+        return edit
+
+    def path_field(self, key: str, caption: str, filters: str, save: bool = False,
+                   placeholder: str = "") -> QWidget:
+        edit = self.line(key, placeholder)
+        browse = QPushButton("…")
+        browse.setFixedWidth(34)
+
+        def pick() -> None:
+            start = edit.text() or self.settings.value("last_dir", "", str)
+            if save:
+                chosen, _ = QFileDialog.getSaveFileName(self, caption, start, filters)
+            else:
+                chosen, _ = QFileDialog.getOpenFileName(self, caption, start, filters)
+            if chosen:
+                edit.setText(chosen)
+
+        browse.clicked.connect(pick)
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(edit, 1)
+        row.addWidget(browse)
+        return holder
+
+    def _quiet_set(self, key: str, value: Any) -> None:
+        setter = self._setters.get(key)
+        if setter is not None:
+            setter(value)
+
+    # ----------------------------------------------------------------- tabs
+    def _tab_merge(self) -> QWidget:
+        page, layout = _page()
+        common = _form()
+        self.speed_spin = self.num("speed", 0.1, 8.0, 0.1, 2, " ×")
+        common.addRow("Playback speed", self.speed_spin)
+        layout.addLayout(common)
+
+        self.mode_stack = QStackedWidget()
+        # --- interleave
+        inter, il = _page()
+        il.setContentsMargins(0, 0, 0, 0)
+        form = _form()
+        form.addRow("Segment length", self.num("interval", 0.1, 3600, 0.5, 2, " s"))
+        self.strategy = self.combo("strategy", [
+            ("Round-robin", "round-robin"), ("Random", "random"),
+            ("Weighted", "weighted"), ("Sequential", "sequential")])
+        form.addRow("Order", self.strategy)
+        il.addLayout(form)
+        il.addWidget(hint("Takes a slice of each video in turn. Set custom lengths, "
+                          "weights and trims per video in the Clip tab."))
+        adv = Collapsible("Advanced")
+        aform = _form()
+        aform.addRow("Input order", self.line("input_order", "e.g. 2,1,3"))
+        aform.addRow("Import plan", self.path_field(
+            "import_plan", "Import schedule plan", "Plans (*.json);;All files (*.*)"))
+        adv.body_layout.addLayout(aform)
+        il.addWidget(adv)
+        il.addStretch(1)
+        # --- split
+        split, sl = _page()
+        sl.setContentsMargins(0, 0, 0, 0)
+        form = _form()
+        self.grid_combo = QComboBox()
+        self.grid_combo.currentIndexChanged.connect(self._grid_changed)
+        form.addRow("Grid", self.grid_combo)
+        form.addRow("Gap", self.num("split_gap", 0, 200, 2, 0, " px"))
+        sl.addLayout(form)
+        sl.addWidget(hint("Videos fill the grid in list order. Pin a video to a specific "
+                          "cell in the Clip tab."))
+        sl.addStretch(1)
+        # --- pip
+        pip, pl = _page()
+        pl.setContentsMargins(0, 0, 0, 0)
+        form = _form()
+        self.pip_main = QComboBox()
+        self.pip_overlay = QComboBox()
+        self.pip_main.currentIndexChanged.connect(self._pip_roles_changed)
+        self.pip_overlay.currentIndexChanged.connect(self._pip_roles_changed)
+        swap = QPushButton("⇄ Swap")
+        swap.setObjectName("flat")
+        swap.clicked.connect(self._pip_swap)
+        form.addRow("Background", self.pip_main)
+        form.addRow("Overlay", self.pip_overlay)
+        pl.addLayout(form)
+        pl.addWidget(swap, 0, Qt.AlignRight)
+        form = _form()
+        self.pip_preset = QComboBox()
+        for name in (*PIP_PRESETS, "Custom"):
+            self.pip_preset.addItem(name)
+        self.pip_preset.currentIndexChanged.connect(self._pip_preset_changed)
+        form.addRow("Position", self.pip_preset)
+        self.pip_size_slider = SliderSpin(10, 80, 1, 0, 25, " %")
+        self.pip_size_slider.valueChanged.connect(self._pip_size_changed)
+        form.addRow("Overlay size", self.pip_size_slider)
+        form.addRow("Opacity", self.slider("pip_opacity", 0.05, 1.0, 0.05, 2, 1.0))
+        self.border_button = QPushButton("None")
+        self.border_button.clicked.connect(self._pick_border)
+        clear_border = QPushButton("✕")
+        clear_border.setObjectName("flat")
+        clear_border.clicked.connect(lambda: self._set_border(""))
+        border_row = QHBoxLayout()
+        border_row.addWidget(self.border_button, 1)
+        border_row.addWidget(clear_border)
+        form.addRow("Border", border_row)
+        pl.addLayout(form)
+        padv = Collapsible("Advanced")
+        pform = _form()
+        pform.addRow("Border width", self._optional_text("pip_border_width", 1, 100, 2, "px"))
+        pform.addRow("Edge margin", self._optional_text("pip_margin", 0, 400, 2, "px"))
+        padv.body_layout.addLayout(pform)
+        pl.addWidget(padv)
+        pl.addWidget(hint("Drag the overlay in the layout preview to place it freely."))
+        pl.addStretch(1)
+        for page_widget in (inter, split, pip):
+            self.mode_stack.addWidget(page_widget)
+        layout.addWidget(self.mode_stack)
+        layout.addStretch(1)
+        return page
+
+    def _optional_text(self, key: str, low: int, high: int, step: int, suffix: str) -> OptionalSpin:
+        spin = OptionalSpin(low, high, step, 0, f" {suffix}", "Auto")
+        self._bind(key, spin.valueChanged, lambda: spin.text_value(),
+                   lambda v: spin.set_text_value(str(v)))
+        return spin
+
+    def _tab_clip(self) -> QWidget:
+        page, layout = _page()
+        self.clip_stack = QStackedWidget()
+        empty = QLabel("Select a video in the list\nto adjust it individually.")
+        empty.setAlignment(Qt.AlignCenter)
+        empty.setObjectName("muted")
+        self.clip_stack.addWidget(empty)
+
+        content = QWidget()
+        cl = QVBoxLayout(content)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(12)
+        self.clip_title = QLabel("")
+        self.clip_title.setStyleSheet("font-weight:600;font-size:14px;")
+        self.clip_title.setWordWrap(True)
+        self.clip_meta = QLabel("")
+        self.clip_meta.setObjectName("muted")
+        self.clip_meta.setWordWrap(True)
+        cl.addWidget(self.clip_title)
+        cl.addWidget(self.clip_meta)
+
+        self.clip_form = _form()
+        self.clip_interval = self._clip_spin("interval", OptionalSpin(0.1, 3600, 0.5, 2, " s"))
+        self.clip_speed = self._clip_spin("speed", OptionalSpin(0.1, 8, 0.1, 2, " ×"))
+        self.clip_weight = self._clip_spin("weight", OptionalSpin(0.1, 100, 0.5, 2))
+        self.clip_row = OptionalSpin(1, 20, 1, 0, "", "Auto")
+        self.clip_col = OptionalSpin(1, 20, 1, 0, "", "Auto")
+        self.clip_row.valueChanged.connect(self._clip_cell_changed)
+        self.clip_col.valueChanged.connect(self._clip_cell_changed)
+        cell = QWidget()
+        cell_row = QHBoxLayout(cell)
+        cell_row.setContentsMargins(0, 0, 0, 0)
+        cell_row.addWidget(QLabel("Row"))
+        cell_row.addWidget(self.clip_row, 1)
+        cell_row.addWidget(QLabel("Col"))
+        cell_row.addWidget(self.clip_col, 1)
+        self._clip_rows = {
+            "interval": self._clip_row("Segment length", self.clip_interval),
+            "speed": self._clip_row("Speed", self.clip_speed),
+            "weight": self._clip_row("Weight", self.clip_weight),
+            "cell": self._clip_row("Grid cell", cell),
+        }
+        cl.addLayout(self.clip_form)
+
+        self.trim_section = QWidget()
+        tl = QVBoxLayout(self.trim_section)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.addWidget(heading("Kept ranges"))
+        self.trim_list = QListWidget()
+        self.trim_list.setFixedHeight(96)
+        self.trim_list.setStyleSheet(
+            f"QListWidget{{background:{theme.BG};border:1px solid {theme.BORDER};border-radius:6px;}}")
+        tl.addWidget(self.trim_list)
+        trim_buttons = QHBoxLayout()
+        remove = QPushButton("Remove")
+        remove.clicked.connect(self._remove_range)
+        clear = QPushButton("Clear all")
+        clear.clicked.connect(self._clear_ranges)
+        trim_buttons.addWidget(remove)
+        trim_buttons.addWidget(clear)
+        trim_buttons.addStretch(1)
+        tl.addLayout(trim_buttons)
+        tl.addWidget(hint("Scrub the preview, press I and O to mark a section, then "
+                          "Keep range. No ranges means the whole video is used."))
+        cl.addWidget(self.trim_section)
+
+        color = Collapsible("Colour override")
+        cform = _form()
+        self._clip_color: dict[str, OptionalSpin] = {}
+        for name, (label, low, high, step, _default) in COLOR_LABELS.items():
+            spin = self._clip_spin(f"color_{name}", OptionalSpin(low, high, step, 2, "", "Global"))
+            self._clip_color[name] = spin
+            cform.addRow(label, spin)
+        color.body_layout.addLayout(cform)
+        cl.addWidget(color)
+        cl.addStretch(1)
+        self.clip_stack.addWidget(content)
+        layout.addWidget(self.clip_stack)
+        return page
+
+    def _clip_spin(self, key: str, spin: OptionalSpin) -> OptionalSpin:
+        def changed(_value: float) -> None:
+            if self._loading or self.selected is None:
+                return
+            self.file_settings[str(self.selected)][key] = spin.text_value()
+            self._schedule_refresh()
+
+        spin.valueChanged.connect(changed)
+        self._clip_setters[key] = spin.set_text_value
+        return spin
+
+    def _clip_row(self, label: str, widget: QWidget) -> tuple[QLabel, QWidget]:
+        title = QLabel(label)
+        self.clip_form.addRow(title, widget)
+        return title, widget
+
+    def _tab_audio(self) -> QWidget:
+        page, layout = _page()
+        layout.addWidget(self.check("no_audio", "Silent output (remove all audio)"))
+        self.audio_panel = QWidget()
+        al = QVBoxLayout(self.audio_panel)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(12)
+        form = _form()
+        self.audio_source = QComboBox()
+        for label, data in (("Original clip audio", "clips"), ("Music / audio file", "file"),
+                            ("Audio from one of the videos", "video")):
+            self.audio_source.addItem(label, data)
+        self.audio_source.currentIndexChanged.connect(self._audio_source_changed)
+        form.addRow("Source", self.audio_source)
+        self.audio_file = self.path_field(
+            "audio_track", "Choose audio", "Audio (*.mp3 *.wav *.aac *.m4a *.flac *.ogg);;All files (*.*)")
+        self.audio_video = QComboBox()
+        self.audio_video.currentIndexChanged.connect(self._audio_video_changed)
+        self.audio_file_label = QLabel("File")
+        self.audio_video_label = QLabel("Video")
+        form.addRow(self.audio_file_label, self.audio_file)
+        form.addRow(self.audio_video_label, self.audio_video)
+        self.audio_mode = self.combo("audio_mode", [("Replace clip audio", "replace"),
+                                                    ("Mix with clip audio", "mix")])
+        self.audio_mode_label = QLabel("Mode")
+        form.addRow(self.audio_mode_label, self.audio_mode)
+        form.addRow("Volume", self.slider("audio_volume", 0, 4, 0.05, 2, 1.0, " ×"))
+        al.addLayout(form)
+        self.audio_bg = Collapsible("Background track timing")
+        bform = _form()
+        bform.addRow("Track volume", self.slider("background_audio_volume", 0, 4, 0.05, 2, 1.0, " ×"))
+        bform.addRow("Start at", self.num("audio_start", 0, 36000, 1, 2, " s"))
+        bform.addRow("Delay", self.num("audio_delay", 0, 600, 0.5, 2, " s"))
+        bform.addRow("Fade in", self.num("audio_fade_in", 0, 120, 0.5, 2, " s"))
+        bform.addRow("Fade out", self.num("audio_fade_out", 0, 120, 0.5, 2, " s"))
+        self.audio_bg.body_layout.addLayout(bform)
+        al.addWidget(self.audio_bg)
+        layout.addWidget(self.audio_panel)
+        layout.addStretch(1)
+        return page
+
+    def _tab_look(self) -> QWidget:
+        page, layout = _page()
+        layout.addWidget(heading("Frame"))
+        form = _form()
+        self.res_preset = QComboBox()
+        for label in ("Auto", "480p", "720p", "1080p", "1440p", "2160p", "Custom"):
+            self.res_preset.addItem(label)
+        self.res_preset.currentIndexChanged.connect(self._resolution_changed)
+        self.orientation = QComboBox()
+        for label in ("Source", "Landscape", "Portrait", "Square"):
+            self.orientation.addItem(label)
+        self.orientation.currentIndexChanged.connect(self._resolution_changed)
+        self.res_custom = QLineEdit()
+        self.res_custom.setPlaceholderText("1920x1080")
+        self.res_custom.textChanged.connect(self._custom_resolution)
+        form.addRow("Resolution", self.res_preset)
+        form.addRow("Orientation", self.orientation)
+        self.res_custom_label = QLabel("Size")
+        form.addRow(self.res_custom_label, self.res_custom)
+        form.addRow("Fit", self.combo("fit", [("Pad (letterbox)", "pad"), ("Crop to fill", "crop"),
+                                              ("Stretch", "stretch")]))
+        layout.addLayout(form)
+        layout.addWidget(heading("Fades"))
+        form = _form()
+        form.addRow("Fade in", self.num("fade_in", 0, 60, 0.5, 2, " s"))
+        form.addRow("Fade out", self.num("fade_out", 0, 60, 0.5, 2, " s"))
+        layout.addLayout(form)
+        row = QHBoxLayout()
+        row.addWidget(heading("Colour"))
+        row.addStretch(1)
+        reset = QPushButton("Reset")
+        reset.setObjectName("flat")
+        reset.clicked.connect(self._reset_colors)
+        row.addWidget(reset)
+        layout.addLayout(row)
+        form = _form()
+        for name, (label, low, high, step, default) in COLOR_LABELS.items():
+            form.addRow(label, self.slider(name, low, high, step, 2, default))
+        layout.addLayout(form)
+        layout.addWidget(hint("Double-click a slider to reset it."))
+        layout.addStretch(1)
+        return page
+
+    def _tab_output(self) -> QWidget:
+        page, layout = _page()
+        form = _form()
+        form.addRow("Save as", self.path_field(
+            "output", "Save merged video", "MP4 video (*.mp4);;MKV (*.mkv);;MOV (*.mov);;All files (*.*)",
+            save=True, placeholder="merged.mp4"))
+        layout.addLayout(form)
+        layout.addWidget(self.check("overwrite", "Replace the file if it already exists"))
+        adv = Collapsible("Encoding")
+        aform = _form()
+        aform.addRow("Speed preset", self.combo("encoder_preset", [("Automatic", ""), *[(p, p) for p in ENCODING_PRESETS]]))
+        aform.addRow("Video bitrate", self.line("bitrate", "Automatic (e.g. 5M)"))
+        aform.addRow("Title tag", self.line("metadata_title", "Optional"))
+        adv.body_layout.addLayout(aform)
+        layout.addWidget(adv)
+        tools = Collapsible("Plans, logs and tools")
+        tform = _form()
+        tform.addRow("Export plan", self.path_field(
+            "export_plan", "Export schedule plan", "Plans (*.json);;All files (*.*)", save=True))
+        tform.addRow("Write log", self.path_field(
+            "log_file", "Write log file", "Log (*.txt *.log);;All files (*.*)", save=True))
+        tform.addRow("FFmpeg", self.line("ffmpeg"))
+        tform.addRow("ffprobe", self.line("ffprobe"))
+        tools.body_layout.addLayout(tform)
+        layout.addWidget(tools)
+        layout.addStretch(1)
+        return page
+
+    def _build_footer(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.status = QLabel("Add at least two videos to begin.")
+        self.status.setObjectName("muted")
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1000)
+        self.progress.setFixedWidth(220)
+        self.progress.setVisible(False)
+        self.details_button = QPushButton("Details")
+        self.details_button.setToolTip("Show exactly what will be rendered, without rendering")
+        self.details_button.clicked.connect(self._show_details)
+        self.preview_check = self.check("preview", "Draft quality")
+        self.preview_check.setToolTip("Render a fast, low-resolution preview copy")
+        self.render_button = QPushButton("Render")
+        self.render_button.setObjectName("primary")
+        self.render_button.setMinimumWidth(130)
+        self.render_button.clicked.connect(self._render_clicked)
+        row.addWidget(self.status, 1)
+        row.addWidget(self.progress)
+        row.addWidget(self.details_button)
+        row.addWidget(self.preview_check)
+        row.addWidget(self.render_button)
+        return row
+
+    # ============================================================== state
+    def _apply_state(self, state: dict[str, Any]) -> None:
+        self._loading = True
+        try:
+            self.state = {**DEFAULT_STATE, **state}
+            for key, setter in self._setters.items():
+                setter(self.state.get(key, DEFAULT_STATE.get(key, "")))
+            self.mode_switch.setCurrent(self.state["mode"])
+            self.mode_stack.setCurrentIndex(["interleave", "split", "pip"].index(self.state["mode"]))
+            preset = str(self.state.get("resolution_preset") or "Auto")
+            self.res_preset.setCurrentText(preset if self.res_preset.findText(preset) >= 0 else "Custom")
+            self.orientation.setCurrentText(str(self.state.get("orientation") or "Source"))
+            self.res_custom.setText(self.state["resolution"] if self.res_preset.currentText() == "Custom" else "")
+            source = "file" if self.state["audio_track"] else "video" if self.state["audio_from_video"] else "clips"
+            self.audio_source.setCurrentIndex(self.audio_source.findData(source))
+            self.pip_preset.setCurrentText("Custom" if self.state["pip_position"] else "Automatic")
+            self._set_border_label()
+            size = re.fullmatch(r"\s*(\d+)\s*x\s*(\d+)\s*", str(self.state["pip_size"]))
+            ow, _oh = self._output_dims()
+            self.pip_size_slider.setValue(
+                max(10, min(80, round(int(size.group(1)) * 100 / ow))) if size else 25)
+        finally:
+            self._loading = False
+
+    def _after_change(self, key: str) -> None:
+        if key in {"strategy", "interval", "input_order", "import_plan"}:
+            self._schedule_key = None
+        self._schedule_refresh()
+
+    def _schedule_refresh(self) -> None:
+        self._refresh_timer.start()
+
+    def _mode_changed(self, mode: str) -> None:
+        self.state["mode"] = mode
+        self.mode_stack.setCurrentIndex(["interleave", "split", "pip"].index(mode))
+        self._refresh()
+
+    # ============================================================== inputs
+    def _add_files(self) -> None:
+        start = self.settings.value("last_dir", "", str)
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Add videos", start,
+            "Videos (*.mp4 *.mov *.mkv *.avi *.m4v *.webm *.mpeg *.mpg);;All files (*.*)")
+        if files:
+            self.settings.setValue("last_dir", str(Path(files[0]).parent))
+            self._add_paths([Path(f) for f in files])
+
+    def _add_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self, "Add all videos in folder", self.settings.value("last_dir", "", str))
+        if folder:
+            self.settings.setValue("last_dir", folder)
+            self._add_paths([Path(folder)])
+
+    def _add_paths(self, paths: list[Path]) -> None:
+        found: list[Path] = []
+        for path in paths:
+            if path.is_dir():
+                found.extend(sorted(p for p in path.iterdir()
+                                    if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS))
+            elif path.is_file():
+                found.append(path)
+        skipped = 0
+        added = 0
+        for path in found:
+            resolved = path.expanduser().resolve()
+            if resolved in self.inputs or resolved.suffix.lower() not in VIDEO_EXTENSIONS:
+                skipped += 1
+                continue
+            self.inputs.append(resolved)
+            self.file_settings.setdefault(str(resolved), dict(DEFAULT_FILE_SETTINGS))
+            self._probe(resolved)
+            added += 1
+        self._rebuild_list(select=self.inputs[-1] if added else None)
+        if skipped and not added:
+            self.status.setText("Those files are already added or aren't videos.")
+
+    def _probe(self, path: Path) -> None:
+        self._pool.start(ProbeTask(path, str(self.state["ffmpeg"]),
+                                   str(self.state["ffprobe"]), self._signals))
+
+    def _rebuild_list(self, select: Path | None = None) -> None:
+        keep = select or self.selected
+        self.list.blockSignals(True)
+        self.list.clear()
+        for index, path in enumerate(self.inputs):
+            item = QListWidgetItem()
+            item.setData(Qt.UserRole, str(path))
+            self._style_item(item, index, path)
+            self.list.addItem(item)
+            if path == keep:
+                self.list.setCurrentItem(item)
+        self.list.blockSignals(False)
+        self.list_stack.setCurrentIndex(1 if self.inputs else 0)
+        if keep not in self.inputs:
+            keep = self.inputs[0] if self.inputs else None
+            if keep is not None:
+                self.list.setCurrentRow(0)
+        self._select(keep)
+        self._schedule_key = None
+        self._schedule_refresh()
+
+    def _style_item(self, item: QListWidgetItem, index: int, path: Path) -> None:
+        info = self.infos.get(path)
+        error = self.errors.get(path)
+        if error:
+            meta = "Can't read this file"
+        elif info is None:
+            meta = "Reading…"
+        else:
+            meta = f"{fmt_time(info.duration)} · {info.width}×{info.height}"
+        item.setText(f"{index + 1}  {path.name}\n{meta}")
+        item.setToolTip(str(path) + (f"\n{error}" if error else ""))
+        item.setSizeHint(QSize(0, 62))
+        item.setIcon(QIcon(self._thumb_icon(index, path)))
+
+    def _thumb_icon(self, index: int, path: Path) -> QPixmap:
+        size = QSize(88, 50)
+        pixmap = QPixmap(size)
+        pixmap.fill(QColor("#0b0d10"))
+        image = self.thumbs.get(path)
+        painter = QPainter(pixmap)
+        if image is not None:
+            scaled = image.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            painter.drawImage((size.width() - scaled.width()) // 2,
+                              (size.height() - scaled.height()) // 2, scaled)
+        painter.fillRect(0, 0, 4, size.height(), series_color(index))
+        painter.end()
+        return pixmap
+
+    def _order_changed(self) -> None:
+        by_name = {str(p): p for p in self.inputs}
+        self.inputs = [by_name[self.list.item(i).data(Qt.UserRole)] for i in range(self.list.count())]
+        self._rebuild_list()
+
+    def _move_selected(self, delta: int) -> None:
+        if self.selected is None:
+            return
+        i = self.inputs.index(self.selected)
+        j = i + delta
+        if 0 <= j < len(self.inputs):
+            self.inputs[i], self.inputs[j] = self.inputs[j], self.inputs[i]
+            self._rebuild_list()
+
+    def _remove_selected(self) -> None:
+        if self.selected is None:
+            return
+        i = self.inputs.index(self.selected)
+        path = self.inputs.pop(i)
+        self.file_settings.pop(str(path), None)
+        self.selected = None
+        self._rebuild_list(select=self.inputs[min(i, len(self.inputs) - 1)] if self.inputs else None)
+
+    def _on_probed(self, key: str, info: VideoInfo) -> None:
+        path = Path(key)
+        if path not in self.inputs:
+            return
+        self.infos[path] = info
+        self.errors.pop(path, None)
+        self._refresh_item(path)
+        if path == self.selected:
+            self._select(path, reload_player=True)
+        self._schedule_key = None
+        self._schedule_refresh()
+
+    def _on_probe_failed(self, key: str, detail: str) -> None:
+        path = Path(key)
+        self.errors[path] = detail
+        self._log(f"Could not read {path.name}: {detail}")
+        self._refresh_item(path)
+        if path == self.selected:
+            self.clip_meta.setText(detail)
+
+    def _on_thumbnail(self, key: str, image: QImage) -> None:
+        path = Path(key)
+        self.thumbs[path] = image
+        self._refresh_item(path)
+        self._schedule_refresh()
+
+    def _refresh_item(self, path: Path) -> None:
+        if path not in self.inputs:
+            return
+        index = self.inputs.index(path)
+        item = self.list.item(index)
+        if item is not None:
+            self._style_item(item, index, path)
+
+    # --------------------------------------------------------- selection
+    def _selection_changed(self, current: QListWidgetItem | None, _previous: Any) -> None:
+        self._select(Path(current.data(Qt.UserRole)) if current else None)
+
+    def _select(self, path: Path | None, reload_player: bool = True) -> None:
+        self.selected = path
+        self.up_button.setEnabled(path is not None)
+        self.down_button.setEnabled(path is not None)
+        self.remove_button.setEnabled(path is not None)
+        if path is None:
+            self.clip_stack.setCurrentIndex(0)
+            self.player.load(None)
+            return
+        info = self.infos.get(path)
+        index = self.inputs.index(path) + 1
+        self.clip_title.setText(f"{index}. {path.name}")
+        self.clip_meta.setText(self.errors.get(path) or (
+            f"{fmt_time(info.duration)} · {info.width}×{info.height}" +
+            (f" · {info.fps:g} fps" if info.fps else "") +
+            f" · {info.video_codec}" + ("" if info.has_audio else " · no audio")
+            if info else "Reading file…"))
+        settings = self.file_settings.setdefault(str(path), dict(DEFAULT_FILE_SETTINGS))
+        self._loading = True
+        try:
+            for key, setter in self._clip_setters.items():
+                setter(settings.get(key, ""))
+            row, _, col = settings.get("position", "").partition(",")
+            self.clip_row.set_text_value(row)
+            self.clip_col.set_text_value(col)
+        finally:
+            self._loading = False
+        self._populate_ranges()
+        self.clip_stack.setCurrentIndex(1)
+        if reload_player and (info is not None or path in self.errors):
+            if path != self.player.path:
+                self.player.load(path, info.duration if info else 0.0, info.fps if info else None)
+        elif info is None:
+            self.player.load(None)
+            self.player.message.setText("Reading file…")
+
+    # -------------------------------------------------------- trim ranges
+    def _ranges(self) -> list[tuple[float, float]]:
+        if self.selected is None:
+            return []
+        text = self.file_settings[str(self.selected)].get("trim", "")
+        ranges = []
+        for part in filter(None, (p.strip() for p in text.split(";"))):
+            m = RANGE_PATTERN.fullmatch(part)
+            if m:
+                try:
+                    ranges.append((float(m.group(1)), float(m.group(2))))
+                except ValueError:
+                    pass
+        return ranges
+
+    def _store_ranges(self, ranges: list[tuple[float, float]]) -> None:
+        if self.selected is None:
+            return
+        self.file_settings[str(self.selected)]["trim"] = ";".join(
+            f"{a:.3f}:{b:.3f}" for a, b in ranges)
+        self._populate_ranges()
+        self._schedule_key = None
+        self._schedule_refresh()
+
+    def _populate_ranges(self) -> None:
+        ranges = self._ranges()
+        self.trim_list.clear()
+        for a, b in ranges:
+            self.trim_list.addItem(f"{fmt_time(a)}  →  {fmt_time(b)}   ({b - a:.1f}s)")
+        self.player.set_ranges(ranges)
+
+    def _range_added(self, start: float, end: float) -> None:
+        self._store_ranges(sorted([*self._ranges(), (start, end)]))
+        self.tabs.setCurrentIndex(1)
+
+    def _remove_range(self) -> None:
+        row = self.trim_list.currentRow()
+        ranges = self._ranges()
+        if 0 <= row < len(ranges):
+            del ranges[row]
+            self._store_ranges(ranges)
+
+    def _clear_ranges(self) -> None:
+        self._store_ranges([])
+
+    def _clip_cell_changed(self, _value: float) -> None:
+        if self._loading or self.selected is None:
+            return
+        row, col = self.clip_row.text_value(), self.clip_col.text_value()
+        value = f"{int(float(row))},{int(float(col))}" if row and col else ""
+        self.file_settings[str(self.selected)]["position"] = value
+        self._schedule_refresh()
+
+    # --------------------------------------------------- dependent controls
+    def _grid_changed(self, _index: int) -> None:
+        if self._loading:
+            return
+        self.state["split_grid"] = self.grid_combo.currentData() or ""
+        self._schedule_refresh()
+
+    def _audio_source_changed(self, _index: int) -> None:
+        if self._loading:
+            return
+        source = self.audio_source.currentData()
+        if source != "file":
+            self.state["audio_track"] = ""
+            self._quiet(lambda: self._quiet_set("audio_track", ""))
+        if source != "video":
+            self.state["audio_from_video"] = ""
+        elif not self.state["audio_from_video"] and self.inputs:
+            self.state["audio_from_video"] = str(self.inputs[0])
+        self._schedule_refresh()
+        self._sync_audio_visibility()
+
+    def _audio_video_changed(self, _index: int) -> None:
+        if not self._loading and self.audio_source.currentData() == "video":
+            self.state["audio_from_video"] = self.audio_video.currentData() or ""
+            self._schedule_refresh()
+
+    def _sync_audio_visibility(self) -> None:
+        source = self.audio_source.currentData()
+        muted = bool(self.state["no_audio"])
+        self.audio_panel.setEnabled(not muted)
+        for widget, show in ((self.audio_file, source == "file"), (self.audio_file_label, source == "file"),
+                             (self.audio_video, source == "video"), (self.audio_video_label, source == "video"),
+                             (self.audio_mode, source != "clips"), (self.audio_mode_label, source != "clips"),
+                             (self.audio_bg, source == "file")):
+            widget.setVisible(show)
+
+    def _quiet(self, fn: Callable[[], None]) -> None:
+        was = self._loading
+        self._loading = True
+        try:
+            fn()
+        finally:
+            self._loading = was
+
+    def _resolution_changed(self, _index: int = 0) -> None:
+        if self._loading:
+            return
+        preset = self.res_preset.currentText()
+        self.state["resolution_preset"] = preset
+        self.state["orientation"] = self.orientation.currentText()
+        if preset == "Custom":
+            self.state["resolution"] = self.res_custom.text().strip()
+        else:
+            main = self._main_info()
+            self.state["resolution"] = resolution_for(
+                preset, self.orientation.currentText(), (main.width, main.height) if main else None)
+        self._schedule_refresh()
+
+    def _custom_resolution(self, text: str) -> None:
+        if not self._loading and self.res_preset.currentText() == "Custom":
+            self.state["resolution"] = text.strip()
+            self._schedule_refresh()
+
+    def _reset_colors(self) -> None:
+        self._loading = True
+        try:
+            for name, (_l, _lo, _hi, _s, default) in COLOR_LABELS.items():
+                self.state[name] = f"{default:g}"
+                self._setters[name](self.state[name])
+        finally:
+            self._loading = False
+        self._schedule_refresh()
+
+    def _main_info(self) -> VideoInfo | None:
+        if not self.inputs:
+            return None
+        path = self.inputs[0]
+        if self.state["mode"] == "pip":
+            try:
+                path = pip_inputs(self.inputs, self.state)[0]
+            except MergeError:
+                pass
+        return self.infos.get(path)
+
+    def _output_dims(self) -> tuple[int, int]:
+        match = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", str(self.state.get("resolution", "")))
+        if match and int(match.group(1)) > 0 and int(match.group(2)) > 0:
+            return int(match.group(1)), int(match.group(2))
+        main = self._main_info()
+        return (main.width, main.height) if main else (1280, 720)
+
+    # ------------------------------------------------------------ PiP
+    def _pip_swap(self) -> None:
+        main, overlay = self.pip_main.currentIndex(), self.pip_overlay.currentIndex()
+        self.pip_main.setCurrentIndex(overlay)
+        self.pip_overlay.setCurrentIndex(main)
+
+    def _pip_roles_changed(self, _index: int) -> None:
+        if self._loading or self.pip_main.count() == 0:
+            return
+        main, overlay = self.pip_main.currentData(), self.pip_overlay.currentData()
+        if main == overlay:  # keep the two roles distinct
+            other = next((self.pip_overlay.itemData(i) for i in range(self.pip_overlay.count())
+                          if self.pip_overlay.itemData(i) != main), "")
+            self._quiet(lambda: self.pip_overlay.setCurrentIndex(self.pip_overlay.findData(other)))
+            overlay = other
+        self.state["pip_main"], self.state["pip_overlay"] = main, overlay
+        self._apply_pip_preset()
+        self._schedule_refresh()
+
+    def _pip_geometry(self) -> tuple[int, int, tuple[int, int], int] | None:
+        try:
+            state = {**self.state, "pip_position": "", "mode": "pip"}
+            job = prepare_job(self.inputs, state, self.file_settings)
+            main, overlay = job.inputs
+            ow, oh = self._output_dims()
+            info = self.infos.get(overlay)
+            if info is None:
+                return None
+            size, _pos, _bw = job.options.resolved_pip_geometry((info.width, info.height), (ow, oh))
+            margin = job.options.pip_margin
+            if margin is None:
+                margin = max(2, ((min(size) + 39) // 40) * 2)
+            return ow, oh, size, margin
+        except (MergeError, ValueError):
+            return None
+
+    def _apply_pip_preset(self) -> None:
+        preset = self.pip_preset.currentText()
+        if preset == "Custom":
+            return
+        if preset == "Automatic":
+            self.state["pip_position"] = ""
+            return
+        geometry = self._pip_geometry()
+        if geometry is None:
+            return
+        ow, oh, (pw, ph), m = geometry
+        spots = {
+            "Top left": (m, m), "Top right": (ow - pw - m, m),
+            "Bottom left": (m, oh - ph - m), "Bottom right": (ow - pw - m, oh - ph - m),
+            "Center": ((ow - pw) // 2, (oh - ph) // 2),
+        }
+        x, y = spots[preset]
+        x = max(0, min(ow - pw, x)) // 2 * 2
+        y = max(0, min(oh - ph, y)) // 2 * 2
+        self.state["pip_position"] = f"{x},{y}"
+
+    def _pip_preset_changed(self, _index: int) -> None:
+        if self._loading:
+            return
+        self._apply_pip_preset()
+        self._schedule_refresh()
+
+    def _pip_size_changed(self, percent: float) -> None:
+        if self._loading:
+            return
+        ow, oh = self._output_dims()
+        self.state["pip_size"] = f"{max(2, int(ow * percent / 100) // 2 * 2)}x{max(2, int(oh * percent / 100) // 2 * 2)}"
+        self._apply_pip_preset()
+        self._schedule_refresh()
+
+    def _pip_dragged(self, x: int, y: int) -> None:
+        self.state["pip_position"] = f"{x},{y}"
+        self._quiet(lambda: self.pip_preset.setCurrentText("Custom"))
+        self._schedule_refresh()
+
+    def _pick_border(self) -> None:
+        current = QColor(self.state["pip_border"] or "#ffffff")
+        color = QColorDialog.getColor(current, self, "Overlay border colour")
+        if color.isValid():
+            self._set_border(color.name())
+
+    def _set_border(self, value: str) -> None:
+        self.state["pip_border"] = value
+        self._set_border_label()
+        self._schedule_refresh()
+
+    def _set_border_label(self) -> None:
+        value = self.state["pip_border"]
+        if value and value.startswith("#"):
+            fg = "#000" if QColor(value).lightness() > 128 else "#fff"
+            self.border_button.setText(value.upper())
+            self.border_button.setStyleSheet(f"background:{value};color:{fg};")
+        else:
+            self.border_button.setText(value or "None")
+            self.border_button.setStyleSheet("")
+
+    def _reshuffle(self) -> None:
+        self._schedule_key = None
+        self._refresh()
+
+    # =============================================================== refresh
+    def _refresh(self) -> None:
+        mode = self.state["mode"]
+        n = len(self.inputs)
+        self.count_label.setText(f"{n} video{'s' if n != 1 else ''}" if n else "")
+        self.bottom_stack.setCurrentIndex(0 if mode == "interleave" else 1)
+        self.layout_heading.setText("LAYOUT" if mode == "split" else "PICTURE IN PICTURE")
+        self.shuffle_button.setVisible(self.state["strategy"] == "random" and mode == "interleave")
+        self._sync_clip_visibility(mode)
+        self._sync_choices()
+        self._sync_audio_visibility()
+        self.res_custom.setVisible(self.res_preset.currentText() == "Custom")
+        self.res_custom_label.setVisible(self.res_preset.currentText() == "Custom")
+        self.layout_preview.thumbs = {i: self.thumbs[p] for i, p in enumerate(self.inputs) if p in self.thumbs}
+
+        job: Job | None = None
+        problem = ""
+        try:
+            job = prepare_job(self.inputs, self.state, self.file_settings)
+        except (MergeError, ValueError, OSError) as exc:
+            problem = str(exc)
+        if mode == "interleave":
+            self._refresh_schedule(job, problem)
+        else:
+            self._refresh_layout(job, problem, mode)
+
+        if self._render is None:
+            if problem:
+                self.status.setText(problem)
+                self.status.setObjectName("error" if n >= 2 else "muted")
+            else:
+                self.status.setText(self._ready_message(mode))
+                self.status.setObjectName("muted")
+            self.status.style().unpolish(self.status)
+            self.status.style().polish(self.status)
+            self.render_button.setEnabled(job is not None)
+        total = self.schedule_bar.total() if mode == "interleave" and self.schedule else 0
+        self.summary.setText(f"Output ≈ {fmt_time(total)}" if total else "")
+
+    def _ready_message(self, mode: str) -> str:
+        label = {"interleave": "Interleave", "split": "Split screen", "pip": "Picture in picture"}[mode]
+        return f"Ready · {label} · {len(self.inputs)} videos"
+
+    def _sync_clip_visibility(self, mode: str) -> None:
+        show = {
+            "interval": mode == "interleave",
+            "weight": mode == "interleave" and self.state["strategy"] == "weighted",
+            "speed": True,
+            "cell": mode == "split",
+        }
+        for key, (label, widget) in self._clip_rows.items():
+            label.setVisible(show[key])
+            widget.setVisible(show[key])
+        self.trim_section.setVisible(mode == "interleave")
+
+    def _sync_choices(self) -> None:
+        """Keep list-derived combo boxes (PiP roles, grid, audio video) current."""
+        names = [(p.name, str(p)) for p in self.inputs]
+        self._loading = True
+        try:
+            for combo in (self.pip_main, self.pip_overlay, self.audio_video):
+                current = combo.currentData()
+                combo.clear()
+                for label, data in names:
+                    combo.addItem(label, data)
+                index = combo.findData(current)
+                combo.setCurrentIndex(index if index >= 0 else 0)
+            if names:
+                main = self.state["pip_main"] if self.state["pip_main"] in dict(
+                    (d, l) for l, d in names) else names[0][1]
+                overlay = self.state["pip_overlay"]
+                if overlay not in dict((d, l) for l, d in names) or overlay == main:
+                    overlay = next((d for _l, d in names if d != main), "")
+                self.state["pip_main"], self.state["pip_overlay"] = main, overlay
+                self.pip_main.setCurrentIndex(self.pip_main.findData(main))
+                self.pip_overlay.setCurrentIndex(max(0, self.pip_overlay.findData(overlay)))
+                video = self.state["audio_from_video"]
+                if video:
+                    self.audio_video.setCurrentIndex(max(0, self.audio_video.findData(video)))
+            count = max(1, len(self.inputs))
+            choices = [("Auto", "")]
+            for columns in range(1, count + 1):
+                choices.append((f"{columns} × {(count + columns - 1) // columns}",
+                                f"{columns}x{(count + columns - 1) // columns}"))
+            self.grid_combo.clear()
+            seen: set[str] = set()
+            for label, data in choices:
+                if data not in seen:
+                    seen.add(data)
+                    self.grid_combo.addItem(label, data)
+            wanted = self.state["split_grid"]
+            if wanted and self.grid_combo.findData(wanted) < 0:
+                self.grid_combo.addItem(wanted.replace("x", " × "), wanted)
+            self.grid_combo.setCurrentIndex(max(0, self.grid_combo.findData(wanted)))
+        finally:
+            self._loading = False
+
+    def _refresh_schedule(self, job: Job | None, problem: str) -> None:
+        if job is None:
+            self.schedule = ()
+            self.schedule_bar.set_message(
+                problem if len(self.inputs) >= 2 else "Add two or more videos to see the merge timeline.")
+            return
+        key = (
+            tuple(self.inputs), self.state["interval"], self.state["speed"], self.state["strategy"],
+            self.state["input_order"], self.state["import_plan"],
+            tuple(sorted((k, v["interval"], v["speed"], v["weight"], v["trim"])
+                         for k, v in self.file_settings.items())),
+            tuple(sorted((str(p), i.duration) for p, i in self.infos.items())),
+        )
+        if key != self._schedule_key:
+            try:
+                self.schedule = interleave_schedule(job, self.infos)
+                self._schedule_key = key
+            except (MergeError, ValueError, OSError) as exc:
+                self.schedule = ()
+                self._schedule_key = None
+                self.schedule_bar.set_message(str(exc))
+                return
+        self.schedule_bar.set_schedule(self.schedule, [p.name for p in self.inputs])
+
+    def _refresh_layout(self, job: Job | None, problem: str, mode: str) -> None:
+        preview = self.layout_preview
+        if job is None:
+            preview.clear(problem or "Add two or more videos.")
+            return
+        ow, oh = self._output_dims()
+        preview.canvas = (ow, oh)
+        names = {p: i for i, p in enumerate(self.inputs)}
+        try:
+            if mode == "split":
+                opts = job.options
+                columns, rows = opts.resolved_split_grid(len(job.inputs), ow, oh)
+                positions = opts.resolved_split_positions(job.inputs, (columns, rows))
+                gap = opts.split_gap
+                cw = (ow - gap * (columns - 1)) / columns
+                ch = (oh - gap * (rows - 1)) / rows
+                preview.tiles = [
+                    (QRectF(col * (cw + gap), row * (ch + gap), cw, ch), names[path], path.name)
+                    for path, (row, col) in zip(job.inputs, positions)
+                ]
+                preview.pip = None
+            else:
+                main, overlay = job.inputs
+                info = self.infos.get(overlay)
+                if info is None:
+                    preview.clear("Reading video details…")
+                    return
+                (pw, ph), (x, y), _bw = job.options.resolved_pip_geometry(
+                    (info.width, info.height), (ow, oh))
+                preview.tiles = [(QRectF(0, 0, ow, oh), names[main], main.name)]
+                border = job.options.pip_border_color
+                preview.pip = (QRectF(x, y, pw, ph), names[overlay], overlay.name,
+                               QColor(border) if border and QColor(border).isValid() else None,
+                               job.options.pip_opacity)
+        except (MergeError, ValueError) as exc:
+            preview.clear(str(exc))
+            return
+        preview.update()
+
+    # ================================================================ render
+    def _render_clicked(self) -> None:
+        if self._render is not None:
+            self._cancel_render()
+            return
+        job = self._checked_job()
+        if job is None:
+            return
+        if job.actual_output.exists() and not job.options.overwrite:
+            answer = QMessageBox.question(
+                self, "File exists", f"“{job.actual_output.name}” already exists. Replace it?")
+            if answer != QMessageBox.Yes:
+                return
+            job = self._checked_job({"overwrite": True})
+            if job is None:
+                return
+        schedule = None
+        if job.mode == "interleave":
+            self._refresh_timer.stop()
+            self._refresh()
+            schedule = self.schedule or None
+        self.player.pause()
+        self.log_panel.clear()
+        self._log(f"Rendering {len(job.inputs)} videos → {job.actual_output}")
+        worker = RenderWorker(job, schedule, self)
+        worker.progress.connect(self._render_progress)
+        worker.log.connect(self._log)
+        worker.succeeded.connect(self._render_done)
+        worker.failed.connect(self._render_failed)
+        worker.cancelled.connect(self._render_cancelled)
+        worker.finished.connect(self._render_finished)
+        self._render = worker
+        self._set_busy(True)
+        worker.start()
+
+    def _checked_job(self, overrides: dict[str, Any] | None = None) -> Job | None:
+        try:
+            job = prepare_job(self.inputs, {**self.state, **(overrides or {})}, self.file_settings)
+            check_job_files(job)
+            return job
+        except (MergeError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Can't render yet", str(exc))
+            return None
+
+    def _set_busy(self, busy: bool) -> None:
+        self.progress.setVisible(busy)
+        self.progress.setValue(0)
+        self.render_button.setText("Cancel" if busy else "Render")
+        self.render_button.setObjectName("danger" if busy else "primary")
+        self.render_button.style().unpolish(self.render_button)
+        self.render_button.style().polish(self.render_button)
+        self.details_button.setEnabled(not busy)
+        self.mode_switch.setEnabled(not busy)
+        self.tabs.setEnabled(not busy)
+        self.list.setEnabled(not busy)
+
+    def _cancel_render(self) -> None:
+        if self._render is not None:
+            self.status.setText("Cancelling…")
+            self._render.cancel()
+
+    def _render_progress(self, fraction: float, speed: str) -> None:
+        self.progress.setValue(int(fraction * 1000))
+        self.status.setText(f"Rendering… {fraction * 100:.0f}%" + (f" · {speed}" if speed else ""))
+
+    def _render_done(self, output: str) -> None:
+        self._log(f"Render complete: {output}")
+        self.status.setText(f"Done · {Path(output).name}")
+        box = QMessageBox(self)
+        box.setWindowTitle("Render complete")
+        box.setText(f"Created {Path(output).name}")
+        box.setInformativeText(str(Path(output).parent))
+        play = box.addButton("Play", QMessageBox.AcceptRole)
+        folder = box.addButton("Show folder", QMessageBox.ActionRole)
+        box.addButton("Close", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is play:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(output))
+        elif box.clickedButton() is folder:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(output).parent)))
+
+    def _render_failed(self, message: str) -> None:
+        self._log(f"ERROR: {message}")
+        self.status.setText("Render failed")
+        QMessageBox.critical(self, "Render failed", message)
+
+    def _render_cancelled(self) -> None:
+        self._log("Render cancelled. Any partial output file was left in place.")
+        self.status.setText("Render cancelled")
+
+    def _render_finished(self) -> None:
+        worker, self._render = self._render, None
+        if worker is not None:
+            worker.deleteLater()
+        self._set_busy(False)
+        self._refresh()
+
+    # ================================================================ details
+    def _show_details(self) -> None:
+        job = self._checked_job()
+        if job is None:
+            return
+        schedule = None
+        if job.mode == "interleave":
+            self._refresh()
+            schedule = self.schedule or None
+        self.details_button.setEnabled(False)
+        self.status.setText("Inspecting — nothing will be rendered…")
+        worker = InspectWorker(job, schedule, self)
+        worker.report.connect(self._details_ready)
+        worker.failed.connect(self._details_failed)
+        worker.finished.connect(lambda: (self.details_button.setEnabled(self._render is None),
+                                         worker.deleteLater(), self._refresh()))
+        self._inspect = worker
+        worker.start()
+
+    def _details_failed(self, message: str) -> None:
+        QMessageBox.warning(self, "Merge details", message)
+
+    def _details_ready(self, report: str) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Merge details")
+        dialog.resize(820, 640)
+        layout = QVBoxLayout(dialog)
+        text = QPlainTextEdit(report)
+        text.setReadOnly(True)
+        text.setStyleSheet("font-family:Consolas,monospace;font-size:12px;")
+        layout.addWidget(text, 1)
+        row = QHBoxLayout()
+        save = QPushButton("Save report…")
+        copy = QPushButton("Copy")
+        close = QPushButton("Close")
+        close.setObjectName("primary")
+        row.addWidget(save)
+        row.addWidget(copy)
+        row.addStretch(1)
+        row.addWidget(close)
+        layout.addLayout(row)
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(report))
+        close.clicked.connect(dialog.accept)
+
+        def save_report() -> None:
+            chosen, _ = QFileDialog.getSaveFileName(dialog, "Save report", "merge-details.txt", "Text (*.txt)")
+            if chosen:
+                try:
+                    Path(chosen).write_text(report + "\n", encoding="utf-8")
+                except OSError as exc:
+                    QMessageBox.warning(dialog, "Save report", str(exc))
+
+        save.clicked.connect(save_report)
+        dialog.exec()
+
+    # ============================================================== profiles
+    def _save_profile(self) -> None:
+        name, ok = QInputDialog.getText(self, "Save profile", "Profile name (letters, numbers, - _):")
+        if not ok or not name.strip():
+            return
+        try:
+            path = save_desktop_profile(name.strip(), self.inputs, self.state, self.file_settings)
+        except MergeError as exc:
+            QMessageBox.warning(self, "Save profile", str(exc))
+            return
+        self.status.setText(f"Saved profile → {path}")
+        self._log(f"Saved profile: {path}")
+
+    def _open_profile(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Open profile", "config/desktop_profiles", "Profiles (*.json);;All files (*.*)")
+        if not chosen:
+            return
+        try:
+            inputs, state, file_settings = load_desktop_profile(Path(chosen))
+        except MergeError as exc:
+            QMessageBox.warning(self, "Open profile", str(exc))
+            return
+        self._load_session(inputs, state, file_settings)
+        self._log(f"Loaded profile: {chosen}")
+
+    def _load_session(self, inputs: list[Path], state: dict[str, Any],
+                      file_settings: dict[str, dict[str, Any]]) -> None:
+        self.inputs = [p.expanduser().resolve() for p in inputs]
+        self.file_settings = {str(Path(k).expanduser().resolve()): {**DEFAULT_FILE_SETTINGS, **v}
+                              for k, v in file_settings.items()}
+        for p in self.inputs:
+            self.file_settings.setdefault(str(p), dict(DEFAULT_FILE_SETTINGS))
+        self.infos.clear()
+        self.errors.clear()
+        self.thumbs.clear()
+        self.selected = None
+        self._schedule_key = None
+        self._apply_state(state)
+        for p in self.inputs:
+            self._probe(p)
+        self._rebuild_list(select=self.inputs[0] if self.inputs else None)
+
+    def _reset(self) -> None:
+        if self.inputs and QMessageBox.question(
+                self, "Reset", "Remove all videos and restore default settings?") != QMessageBox.Yes:
+            return
+        self._load_session([], dict(DEFAULT_STATE), {})
+
+    # ================================================================= misc
+    def _log(self, message: str) -> None:
+        self.log_panel.appendPlainText(message)
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        paths = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            self._add_paths(paths)
+
+    def _restore_geometry(self) -> None:
+        geometry = self.settings.value("geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        for key, splitter in (("body_split", self.body_splitter), ("center_split", self.center_splitter)):
+            sizes = self.settings.value(key)
+            if sizes:
+                try:
+                    splitter.setSizes([int(s) for s in sizes])
+                except (TypeError, ValueError):
+                    pass
+
+    def closeEvent(self, event) -> None:
+        if self._render is not None:
+            answer = QMessageBox.question(
+                self, "Render in progress", "Cancel the render and quit?")
+            if answer != QMessageBox.Yes:
+                event.ignore()
+                return
+            self._render.cancel()
+            self._render.wait(8000)
+        self.player.load(None)
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("body_split", self.body_splitter.sizes())
+        self.settings.setValue("center_split", self.center_splitter.sizes())
+        super().closeEvent(event)

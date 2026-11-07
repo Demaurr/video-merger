@@ -9,8 +9,14 @@ description = "A simple CLI for interleaving sections of multiple videos."
 readme = "README.md"
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+gui = ["PySide6>=6.6"]
+
 [project.scripts]
 video-merger = "video_merger.cli:main"
+
+[project.gui-scripts]
+video-merger-gui = "video_merger.gui.app:main"
 
 [tool.setuptools.packages.find]
 include = ["video_merger*"]

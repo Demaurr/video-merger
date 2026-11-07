@@ -1,0 +1,163 @@
+"""Background tasks so the UI thread never blocks on FFmpeg."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+from PySide6.QtCore import QObject, QRunnable, QThread, Signal
+from PySide6.QtGui import QImage
+
+from video_merger.cli import _format_merge_info
+from video_merger.gui.job import Job
+from video_merger.media import MediaError, probe_video
+from video_merger.merge import VideoMerger
+from video_merger.models import Segment
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class _TaskSignals(QObject):
+    probed = Signal(str, object)
+    probe_failed = Signal(str, str)
+    thumbnail = Signal(str, QImage)
+
+
+class ProbeTask(QRunnable):
+    """Reads metadata and grabs a thumbnail for one video."""
+
+    def __init__(self, path: Path, ffmpeg: str, ffprobe: str, signals: _TaskSignals) -> None:
+        super().__init__()
+        self.path, self.ffmpeg, self.ffprobe, self.signals = path, ffmpeg, ffprobe, signals
+
+    def run(self) -> None:
+        key = str(self.path)
+        try:
+            info = probe_video(self.path, self.ffprobe)
+        except MediaError as exc:
+            self.signals.probe_failed.emit(key, str(exc))
+            return
+        except Exception as exc:  # never let a worker thread die silently
+            self.signals.probe_failed.emit(key, str(exc))
+            return
+        self.signals.probed.emit(key, info)
+        at = min(1.0, info.duration / 3) if info.duration else 0.0
+        command = [
+            self.ffmpeg, "-hide_banner", "-loglevel", "error",
+            "-ss", f"{at:.3f}", "-i", key, "-frames:v", "1",
+            "-vf", "scale=480:-2", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
+        ]
+        try:
+            result = subprocess.run(
+                command, capture_output=True, timeout=25, check=False,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        if result.returncode == 0 and result.stdout:
+            image = QImage.fromData(result.stdout, "PNG")
+            if not image.isNull():
+                self.signals.thumbnail.emit(key, image)
+
+
+class RenderCancelled(Exception):
+    pass
+
+
+class RenderWorker(QThread):
+    progress = Signal(float, str)
+    log = Signal(str)
+    succeeded = Signal(str)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, job: Job, schedule: tuple[Segment, ...] | None, parent=None) -> None:
+        super().__init__(parent)
+        self.job, self.schedule = job, schedule
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def run(self) -> None:
+        job = self.job
+        handle = None
+        try:
+            handle = job.log_file.open("w", encoding="utf-8") if job.log_file else None
+
+            def on_log(message: str) -> None:
+                line = message.rstrip()
+                self.log.emit(line)
+                if handle is not None:
+                    handle.write(line + "\n")
+                    handle.flush()
+
+            def on_progress(current: float, total: float, message: str) -> None:
+                if self._cancel:
+                    # Raising here makes the engine kill FFmpeg and unwind.
+                    raise RenderCancelled
+                self.progress.emit(current / total if total else 0.0, message)
+
+            VideoMerger(job.options).merge(
+                job.inputs,
+                job.output,
+                progress_callback=on_progress,
+                log_callback=on_log,
+                schedule=self.schedule,
+                export_plan=job.export_plan,
+            )
+        except RenderCancelled:
+            self.cancelled.emit()
+        except Exception as exc:
+            if self._cancel:
+                self.cancelled.emit()
+            else:
+                self.failed.emit(str(exc))
+        else:
+            self.succeeded.emit(str(job.actual_output))
+        finally:
+            if handle is not None:
+                handle.close()
+
+
+class InspectWorker(QThread):
+    report = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, job: Job, schedule: tuple[Segment, ...] | None, parent=None) -> None:
+        super().__init__(parent)
+        self.job, self.schedule = job, schedule
+
+    def run(self) -> None:
+        job, options = self.job, self.job.options
+        args = SimpleNamespace(
+            inputs=job.inputs,
+            output=job.output,
+            import_plan=job.import_plan,
+            export_plan=None,
+            trim=list(options.file_trims.items()),
+            weight=list(options.file_weights.items()),
+            file_interval=list(options.file_intervals.items()),
+            interval=options.default_interval,
+            strategy=options.strategy.value,
+        )
+        try:
+            text = _format_merge_info(
+                args,
+                options,
+                dict(options.file_intervals),
+                {p: list(r) for p, r in options.file_trims.items()},
+                dict(options.file_speeds),
+                dict(options.file_weights),
+                self.schedule,
+                None,
+            )
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        else:
+            self.report.emit(text)
+
+
+def new_task_signals() -> _TaskSignals:
+    return _TaskSignals()

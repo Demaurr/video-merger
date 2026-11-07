@@ -1,0 +1,191 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from video_merger.desktop.options import DEFAULT_FILE_SETTINGS, DEFAULT_STATE
+from video_merger.gui.job import prepare_job, resolution_for
+from video_merger.models import MergeError
+
+
+class JobTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.inputs = [Path("a.mp4").resolve(), Path("b.mp4").resolve()]
+        self.files = {str(p): dict(DEFAULT_FILE_SETTINGS) for p in self.inputs}
+
+    def job(self, **state):
+        return prepare_job(self.inputs, {**DEFAULT_STATE, **state}, self.files)
+
+    def test_interleave_defaults(self) -> None:
+        job = self.job()
+        self.assertEqual(job.mode, "interleave")
+        self.assertEqual(job.inputs, self.inputs)
+
+    def test_requires_two_inputs(self) -> None:
+        with self.assertRaises(MergeError):
+            prepare_job(self.inputs[:1], DEFAULT_STATE, self.files)
+
+    def test_pip_uses_chosen_roles_and_clears_input_order(self) -> None:
+        job = self.job(
+            mode="pip",
+            pip_main=str(self.inputs[1]),
+            pip_overlay=str(self.inputs[0]),
+            input_order="2,1",
+        )
+        self.assertEqual(job.inputs, [self.inputs[1], self.inputs[0]])
+        self.assertTrue(job.options.pip_mode)
+
+    def test_split_keeps_input_order(self) -> None:
+        job = self.job(mode="split", input_order="2,1")
+        self.assertEqual(job.options.input_order, (2, 1))
+
+    def test_pip_settings_ignored_outside_pip_mode(self) -> None:
+        self.job(mode="interleave", pip_size="320x180", pip_position="2,2")
+
+    def test_preview_output_name(self) -> None:
+        job = self.job(output="out.mp4", preview=True)
+        self.assertEqual(job.actual_output.name, "out_preview.mp4")
+
+    def test_empty_output_rejected(self) -> None:
+        with self.assertRaises(MergeError):
+            self.job(output="  ")
+
+    def test_resolution_helper(self) -> None:
+        self.assertEqual(resolution_for("720p", "Landscape", None), "1280x720")
+        self.assertEqual(resolution_for("1080p", "Portrait", None), "1080x1920")
+        self.assertEqual(resolution_for("Auto", "Square", (1920, 1080)), "1080x1080")
+        self.assertEqual(resolution_for("Auto", "Source", (1920, 1080)), "")
+
+
+try:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+    from PySide6.QtWidgets import QApplication
+
+    HAVE_QT = True
+except ImportError:  # pragma: no cover
+    HAVE_QT = False
+
+HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+def pump(ms: int) -> None:
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+@unittest.skipUnless(HAVE_QT and HAVE_FFMPEG, "needs PySide6 and FFmpeg")
+class WindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        QCoreApplication.setOrganizationName("VideoMergerTests")
+        QCoreApplication.setApplicationName("VideoMergerTests")
+        cls.app = QApplication.instance() or QApplication([])
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name)
+        cls.clips = []
+        for name, source in (("a", "testsrc"), ("b", "smptebars")):
+            path = cls.dir / f"{name}.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", f"{source}=size=320x180:rate=30", "-t", "4",
+                    "-pix_fmt", "yuv420p", str(path),
+                ],
+                check=True,
+            )
+            cls.clips.append(path)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.tmp.cleanup()
+
+    def make_window(self):
+        from video_merger.gui.window import MainWindow
+
+        window = MainWindow()
+        window.settings.clear()
+        window._add_paths(list(self.clips))
+        for _ in range(60):
+            pump(100)
+            if len(window.infos) == 2:
+                break
+        pump(300)
+        self.addCleanup(window.close)
+        return window
+
+    def test_schedule_and_modes(self) -> None:
+        window = self.make_window()
+        self.assertEqual(len(window.infos), 2)
+        self.assertTrue(window.schedule)
+        self.assertTrue(window.render_button.isEnabled())
+        for mode in ("split", "pip", "interleave"):
+            window._mode_changed(mode)
+            self.assertTrue(window.render_button.isEnabled(), mode)
+
+    def test_trim_range_round_trip_and_schedule(self) -> None:
+        window = self.make_window()
+        before = sum(s.duration for s in window.schedule)
+        window._range_added(0.0, 1.0)
+        pump(300)
+        self.assertEqual(window.file_settings[str(window.selected)]["trim"], "0.000:1.000")
+        self.assertLess(sum(s.duration for s in window.schedule), before)
+        window._clear_ranges()
+        pump(300)
+        self.assertEqual(sum(s.duration for s in window.schedule), before)
+
+    def test_reorder_updates_inputs(self) -> None:
+        window = self.make_window()
+        first = window.inputs[0]
+        window._move_selected(1 if window.selected == first else -1)
+        self.assertNotEqual(window.inputs[0], first)
+
+    def test_profile_round_trip(self) -> None:
+        from video_merger.desktop.options import load_desktop_profile, save_desktop_profile
+
+        window = self.make_window()
+        window.state["interval"] = "3"
+        path = save_desktop_profile(
+            "t", window.inputs, window.state, window.file_settings, self.dir / "profiles"
+        )
+        inputs, state, files = load_desktop_profile(path)
+        other = self.make_window()
+        other._load_session(inputs, state, files)
+        pump(300)
+        self.assertEqual(other.state["interval"], "3")
+        self.assertEqual(other.inputs, window.inputs)
+
+    def test_render_and_cancel(self) -> None:
+        from video_merger.gui.workers import RenderWorker
+
+        window = self.make_window()
+        window.state["output"] = str(self.dir / "out.mp4")
+        done = []
+        worker = RenderWorker(window._checked_job(), window.schedule)
+        worker.succeeded.connect(done.append)
+        worker.start()
+        for _ in range(300):
+            pump(100)
+            if done:
+                break
+        worker.wait()
+        self.assertTrue(done and Path(done[0]).is_file())
+
+        cancelled = []
+        window.state["overwrite"] = True
+        worker = RenderWorker(window._checked_job(), window.schedule)
+        worker.cancelled.connect(lambda: cancelled.append(True))
+        worker.cancel()  # honoured on the first progress tick
+        worker.start()
+        worker.wait(30000)
+        pump(100)
+        self.assertEqual(cancelled, [True])
+
+
+if __name__ == "__main__":
+    unittest.main()
