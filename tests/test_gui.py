@@ -186,6 +186,80 @@ class WindowTests(unittest.TestCase):
         pump(100)
         self.assertEqual(cancelled, [True])
 
+    def test_seekbar_drag_selects_and_click_seeks(self) -> None:
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from video_merger.gui.widgets import SeekBar
+
+        bar = SeekBar()
+        bar.resize(420, 36)
+        bar.set_state(duration=10.0, position=0.0)
+        seeks = []
+        bar.seekRequested.connect(seeks.append)
+
+        def send(kind, x, button, buttons):
+            point = QPointF(x, 18)
+            event = QMouseEvent(kind, point, point, button, buttons, Qt.NoModifier)
+            {
+                QEvent.MouseButtonPress: bar.mousePressEvent,
+                QEvent.MouseMove: bar.mouseMoveEvent,
+                QEvent.MouseButtonRelease: bar.mouseReleaseEvent,
+            }[kind](event)
+
+        send(QEvent.MouseButtonPress, 110, Qt.LeftButton, Qt.LeftButton)
+        send(QEvent.MouseMove, 210, Qt.NoButton, Qt.LeftButton)
+        send(QEvent.MouseButtonRelease, 210, Qt.LeftButton, Qt.NoButton)
+        a, b = bar.selection()
+        self.assertAlmostEqual(a, 2.5, delta=0.1)
+        self.assertAlmostEqual(b, 5.0, delta=0.1)
+        self.assertFalse(seeks)
+        send(QEvent.MouseButtonPress, 320, Qt.LeftButton, Qt.LeftButton)
+        send(QEvent.MouseButtonRelease, 320, Qt.LeftButton, Qt.NoButton)
+        self.assertTrue(seeks)
+        send(QEvent.MouseButtonPress, 10, Qt.RightButton, Qt.RightButton)
+        self.assertIsNone(bar.selection())
+
+    def test_cut_list_build_edit_and_render(self) -> None:
+        from video_merger.gui.workers import RenderWorker
+
+        window = self.make_window()
+        a, b = window.inputs
+        window.player.path = a
+        window._mode_changed("cuts")
+        self.assertFalse(window.render_button.isEnabled())  # nothing in the list yet
+        window._add_cut(0.5, 1.5, None)
+        window.player.path = b
+        window._cut_dropped(1.0, 3.0, 1)  # dropped after the first clip
+        window.player.path = a
+        window._cut_dropped(2.0, 2.5, 0)  # dropped at the front
+        self.assertEqual([c.path for c in window.cuts], [a, a, b])
+        window._cut_reorder(0, 2)  # move the first clip to the end
+        self.assertEqual([round(c.start, 1) for c in window.cuts], [0.5, 1.0, 2.0])
+        window._cut_edge(1, 1.0, 2.5)  # drag a clip's right edge
+        window.cuts[0].speed = 2.0
+        window._after_cuts_changed()
+        pump(300)
+        self.assertTrue(window.render_button.isEnabled(), window.status.text())
+        job = window._checked_job()
+        self.assertEqual(job.mode, "cuts")
+        self.assertAlmostEqual(
+            sum(s.output_duration for s in job.schedule), 0.5 + 1.5 + 0.5, places=3
+        )
+        window.state["output"] = str(self.dir / "cuts.mp4")
+        done = []
+        job = window._checked_job()
+        worker = RenderWorker(job, job.schedule)
+        worker.succeeded.connect(done.append)
+        worker.start()
+        for _ in range(300):
+            pump(100)
+            if done:
+                break
+        worker.wait()
+        self.assertTrue(done and Path(done[0]).is_file())
+        window._cut_remove(0)
+        self.assertEqual(len(window.cuts), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

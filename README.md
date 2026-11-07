@@ -89,6 +89,21 @@ the input order and settings under `config/desktop_profiles/`. Rendering runs
 in the background and reports progress, log output, and errors. The current
 merger API does not provide a safe render-cancellation operation.
 
+Build an ordered cut list with repeatable `--clip "VIDEO=START:END[@SPEED]"`
+options. The merged video plays the clips exactly in the order given, so a
+10-23 second section of one video can sit between sections of another. The same
+video may appear several times, at least two different videos are required, and
+`--clip` cannot be combined with `--import-plan`, `--split`, or `--pip`:
+
+```powershell
+video-merger --clip "a.mp4=0:10" --clip "b.mp4=10:23" --clip "a.mp4=10:30@2" -o cut.mp4
+```
+
+In the PySide6 app this is the **Cut list** mode: drag across a video's
+timeline to select a section, drop it into the strip under the player, then
+drag clips to reorder them or drag their edges to trim. Cut lists can be saved
+as schedule plans.
+
 Inspect one video without merging it:
 
 ```powershell

@@ -12,10 +12,28 @@ from typing import Any, Mapping, Sequence
 from video_merger.desktop.options import options_from_state
 from video_merger.media import VideoInfo
 from video_merger.models import MergeError, MergeOptions, Segment
-from video_merger.schedule_plan import load_schedule_plan
+from video_merger.schedule_plan import load_schedule_plan, plan_from_clips
 from video_merger.scheduler import build_schedule
 
 MODES = ("interleave", "split", "pip")
+
+
+@dataclass
+class CutClip:
+    """One section of a source video in the ordered cut list."""
+
+    path: Path
+    start: float
+    end: float
+    speed: float = 1.0
+
+    @property
+    def duration(self) -> float:
+        return self.end - self.start
+
+    @property
+    def output_duration(self) -> float:
+        return self.duration / self.speed
 RESOLUTION_LONG_SIDE = {480: 854, 720: 1280, 1080: 1920, 1440: 2560, 2160: 3840}
 PIP_PRESETS = ("Automatic", "Top left", "Top right", "Bottom left", "Bottom right", "Center")
 
@@ -28,9 +46,12 @@ class Job:
     import_plan: Path | None
     export_plan: Path | None
     log_file: Path | None
+    schedule: tuple[Segment, ...] | None = None  # set for cut lists
 
     @property
     def mode(self) -> str:
+        if self.schedule is not None:
+            return "cuts"
         if self.options.pip_mode:
             return "pip"
         return "split" if self.options.split_screen else "interleave"
@@ -134,6 +155,34 @@ def prepare_job(
     if import_plan is not None and mode != "interleave":
         raise MergeError("Schedule plans apply only to regular interleave mode.")
     return Job(options, merge_inputs, output, import_plan, export_plan, log_file)
+
+
+def prepare_cut_job(
+    cuts: Sequence[CutClip],
+    state: Mapping[str, Any],
+    file_settings: Mapping[str, Mapping[str, Any]],
+) -> Job:
+    """Build a job that plays ``cuts`` in the order given."""
+    plan = plan_from_clips([(c.path, c.start, c.end, c.speed) for c in cuts])
+    cut_state = {
+        **state,
+        "mode": "interleave",
+        "input_order": "",
+        "import_plan": "",
+        "speed": "1",
+        "interval": "2",
+        "strategy": "round-robin",
+    }
+    settings = {
+        str(path): {
+            **dict(file_settings.get(str(path), {})),
+            "interval": "", "speed": "", "weight": "", "trim": "", "position": "",
+        }
+        for path in plan.inputs
+    }
+    job = prepare_job(list(plan.inputs), cut_state, settings)
+    return Job(job.options, job.inputs, job.output, None, job.export_plan,
+               job.log_file, plan.segments)
 
 
 def check_job_files(job: Job) -> None:

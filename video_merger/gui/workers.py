@@ -141,6 +141,7 @@ class InspectWorker(QThread):
             file_interval=list(options.file_intervals.items()),
             interval=options.default_interval,
             strategy=options.strategy.value,
+            clip=job.schedule is not None,
         )
         try:
             text = _format_merge_info(

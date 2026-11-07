@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Sequence
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPen
+from PySide6.QtCore import QMimeData, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QDrag, QFont, QFontMetrics, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QButtonGroup,
@@ -250,23 +250,38 @@ class InputList(QListWidget):
 
 
 # ------------------------------------------------------------------- seek bar
+RANGE_MIME = "application/x-videomerger-range"
+
+
 class SeekBar(QWidget):
-    """Playback scrubber that also shows kept trim ranges and in/out marks."""
+    """Scrubber with a draggable selection.
+
+    * click: jump there            * drag the playhead: scrub
+    * drag on empty track: select  * drag a handle: adjust the selection
+    * drag the selection body: carry it onto the cut list
+    * right-click: clear the selection
+    """
 
     seekRequested = Signal(float)
+    selectionChanged = Signal()
+
+    HANDLE = 7
 
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedHeight(30)
-        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(36)
+        self.setMouseTracking(True)
         self.duration = 0.0
         self.position = 0.0
         self.ranges: list[tuple[float, float]] = []
         self.mark_in: float | None = None
         self.mark_out: float | None = None
         self.color = QColor(theme.ACCENT)
-        self._dragging = False
+        self._mode = ""
+        self._anchor = 0.0
+        self._press_x = 0.0
 
+    # -- state
     def set_state(self, duration: float | None = None, position: float | None = None) -> None:
         if duration is not None:
             self.duration = max(0.0, duration)
@@ -274,20 +289,47 @@ class SeekBar(QWidget):
             self.position = position
         self.update()
 
+    def selection(self) -> tuple[float, float] | None:
+        if self.mark_in is None or self.mark_out is None:
+            return None
+        a, b = sorted((self.mark_in, self.mark_out))
+        return (a, b) if b - a > 0.01 else None
+
+    def set_selection(self, start: float | None, end: float | None) -> None:
+        self.mark_in, self.mark_out = start, end
+        self.update()
+        self.selectionChanged.emit()
+
+    # -- geometry
     def _x(self, seconds: float) -> float:
-        return 8 + (self.width() - 16) * (seconds / self.duration if self.duration else 0)
+        return 10 + (self.width() - 20) * (seconds / self.duration if self.duration else 0)
 
     def _seconds(self, x: float) -> float:
-        span = max(1, self.width() - 16)
-        return max(0.0, min(1.0, (x - 8) / span)) * self.duration
+        span = max(1, self.width() - 20)
+        return max(0.0, min(1.0, (x - 10) / span)) * self.duration
 
+    def _hit(self, x: float) -> str:
+        sel = self.selection()
+        if sel is not None:
+            xa, xb = self._x(sel[0]), self._x(sel[1])
+            if abs(x - xa) <= self.HANDLE:
+                return "in"
+            if abs(x - xb) <= self.HANDLE:
+                return "out"
+        if abs(x - self._x(self.position)) <= self.HANDLE:
+            return "playhead"
+        if sel is not None and self._x(sel[0]) < x < self._x(sel[1]):
+            return "body"
+        return "track"
+
+    # -- painting
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         mid = self.height() / 2
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(theme.BORDER))
-        p.drawRoundedRect(QRectF(8, mid - 3, self.width() - 16, 6), 3, 3)
+        p.drawRoundedRect(QRectF(10, mid - 3, self.width() - 20, 6), 3, 3)
         if not self.duration:
             return
         if self.ranges:
@@ -297,30 +339,298 @@ class SeekBar(QWidget):
             for start, end in self.ranges:
                 width = max(3.0, self._x(end) - self._x(start))
                 p.drawRoundedRect(QRectF(self._x(start), mid - 5, width, 10), 3, 3)
-        if self.mark_in is not None or self.mark_out is not None:
-            a = self.mark_in if self.mark_in is not None else 0.0
-            b = self.mark_out if self.mark_out is not None else self.duration
-            p.setBrush(QColor(255, 255, 255, 50))
-            p.drawRect(QRectF(self._x(min(a, b)), 2, abs(self._x(b) - self._x(a)), self.height() - 4))
+        sel = self.selection()
+        if sel is not None:
+            xa, xb = self._x(sel[0]), self._x(sel[1])
+            green = QColor(theme.OK)
+            p.setBrush(QColor(green.red(), green.green(), green.blue(), 55))
+            p.drawRect(QRectF(xa, 3, xb - xa, self.height() - 6))
+            p.setBrush(green)
+            for x in (xa, xb):
+                p.drawRoundedRect(QRectF(x - 3, 3, 6, self.height() - 6), 2, 2)
+        elif self.mark_in is not None or self.mark_out is not None:
             p.setPen(QPen(QColor(theme.OK), 2))
             for mark in (self.mark_in, self.mark_out):
                 if mark is not None:
-                    p.drawLine(QPointF(self._x(mark), 3), QPointF(self._x(mark), self.height() - 3))
-        p.setPen(Qt.NoPen)
+                    p.drawLine(QPointF(self._x(mark), 4), QPointF(self._x(mark), self.height() - 4))
+            p.setPen(Qt.NoPen)
+        x = self._x(self.position)
         p.setBrush(QColor(theme.TEXT))
-        p.drawRoundedRect(QRectF(self._x(self.position) - 1.5, 2, 3, self.height() - 4), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(x - 1.5, 1, 3, self.height() - 2), 1.5, 1.5)
+        p.drawEllipse(QPointF(x, 3), 4, 4)
 
+    # -- mouse
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton and self.duration:
-            self._dragging = True
-            self.seekRequested.emit(self._seconds(event.position().x()))
+        if not self.duration:
+            return
+        if event.button() == Qt.RightButton:
+            self.set_selection(None, None)
+            return
+        if event.button() != Qt.LeftButton:
+            return
+        x = event.position().x()
+        self._press_x = x
+        self._mode = self._hit(x)
+        if self._mode == "track":
+            self._anchor = self._seconds(x)
+        elif self._mode == "playhead":
+            self.seekRequested.emit(self._seconds(x))
 
     def mouseMoveEvent(self, event) -> None:
-        if self._dragging:
+        x = event.position().x()
+        if not (event.buttons() & Qt.LeftButton) or not self._mode:
+            hit = self._hit(x) if self.duration else "track"
+            self.setCursor({"in": Qt.SizeHorCursor, "out": Qt.SizeHorCursor,
+                            "playhead": Qt.SizeHorCursor, "body": Qt.OpenHandCursor
+                            }.get(hit, Qt.PointingHandCursor))
+            return
+        seconds = self._seconds(x)
+        if self._mode == "playhead":
+            self.seekRequested.emit(seconds)
+        elif self._mode == "track":
+            if abs(x - self._press_x) > 4:
+                a, b = sorted((self._anchor, seconds))
+                self.set_selection(a, b)
+        elif self._mode in ("in", "out"):
+            sel = self.selection() or (0.0, 0.0)
+            if self._mode == "in":
+                self.set_selection(min(seconds, sel[1] - 0.05), sel[1])
+            else:
+                self.set_selection(sel[0], max(seconds, sel[0] + 0.05))
+        elif self._mode == "body" and abs(x - self._press_x) > 8:
+            self._mode = ""
+            self._start_drag()
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._mode == "track" and abs(event.position().x() - self._press_x) <= 4:
             self.seekRequested.emit(self._seconds(event.position().x()))
+        elif self._mode == "body":  # a plain click inside the selection seeks
+            self.seekRequested.emit(self._seconds(event.position().x()))
+        self._mode = ""
+
+    def _start_drag(self) -> None:
+        sel = self.selection()
+        if sel is None:
+            return
+        mime = QMimeData()
+        mime.setData(RANGE_MIME, f"{sel[0]},{sel[1]}".encode())
+        mime.setText(f"{fmt_time(sel[0])} → {fmt_time(sel[1])}")
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.CopyAction)
+
+
+# --------------------------------------------------------------- cut-list strip
+class CutStrip(QWidget):
+    """Ordered clips of the cut list.
+
+    * click selects (the player jumps to it)   * drag a clip to reorder it
+    * drag a clip's edge to trim it            * Delete removes it
+    * drop a range from the seek bar to insert it where you drop
+    """
+
+    selected = Signal(int)
+    reordered = Signal(int, int)
+    edgeDragged = Signal(int, float, float)
+    rangeDropped = Signal(float, float, int)
+    removeRequested = Signal(int)
+
+    EDGE = 6
+    MIN_W = 34
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setMinimumHeight(86)
+        self.setMouseTracking(True)
+        self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.clips: list = []
+        self.colors: list[QColor] = []
+        self.names: list[str] = []
+        self.current = -1
+        self._rects: list[QRectF] = []
+        self._press: tuple[int, str, float] | None = None
+        self._drop_index: int | None = None
+        self._ghost: tuple[int, float] | None = None
+        self._edge_base: tuple[float, float] = (0.0, 0.0)
+
+    def set_clips(self, clips, colors, names, current: int) -> None:
+        self.clips, self.colors, self.names, self.current = list(clips), colors, names, current
+        self.update()
+
+    def total(self) -> float:
+        return sum(c.output_duration for c in self.clips)
+
+    def _layout(self) -> list[QRectF]:
+        count = len(self.clips)
+        width = max(1, self.width() - 8)
+        total = self.total() or 1.0
+        raw = [max(self.MIN_W, width * c.output_duration / total) for c in self.clips]
+        scale = min(1.0, (width - 3 * count) / max(1.0, sum(raw)))
+        x, rects = 4.0, []
+        for w in raw:
+            rects.append(QRectF(x, 22, w * scale, self.height() - 52))
+            x += w * scale + 3
+        return rects
+
+    def _secs_per_px(self) -> float:
+        width = sum(r.width() for r in self._rects) or 1.0
+        return self.total() / width
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        self._rects = self._layout()
+        if not self.clips:
+            p.setPen(QColor(theme.MUTED))
+            p.drawText(self.rect().adjusted(8, 0, -8, 0), Qt.AlignCenter | Qt.TextWordWrap,
+                       "Drag across a video's timeline to select a section, then drop it here.\n"
+                       "Clips play in the order shown.")
+            return
+        font = QFont(self.font().family(), 9)
+        p.setFont(font)
+        for i, (clip, rect) in enumerate(zip(self.clips, self._rects)):
+            color = self.colors[i] if i < len(self.colors) else QColor(theme.ACCENT)
+            p.setPen(Qt.NoPen)
+            faded = self._ghost is not None and self._ghost[0] == i
+            p.setBrush(QColor(color.red(), color.green(), color.blue(), 110 if faded else 255))
+            p.drawRoundedRect(rect, 5, 5)
+            if i == self.current:
+                p.setPen(QPen(QColor("white"), 2))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 5, 5)
+            p.setPen(QColor("#0b0d10"))
+            label = f"{i + 1}  {self.names[i] if i < len(self.names) else ''}"
+            p.drawText(rect.adjusted(8, 4, -6, 0), Qt.AlignLeft | Qt.AlignTop,
+                       QFontMetrics(font).elidedText(label, Qt.ElideRight, int(rect.width()) - 14))
+            speed = f" · {clip.speed:g}×" if clip.speed != 1 else ""
+            p.drawText(rect.adjusted(8, 0, -6, -4), Qt.AlignLeft | Qt.AlignBottom,
+                       QFontMetrics(font).elidedText(
+                           f"{fmt_time(clip.start)}–{fmt_time(clip.end)}{speed}",
+                           Qt.ElideRight, int(rect.width()) - 14))
+        p.setPen(QColor(theme.MUTED))
+        p.drawText(QRectF(4, 2, self.width() - 8, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                   f"{len(self.clips)} clip{'s' if len(self.clips) != 1 else ''}")
+        p.drawText(QRectF(4, 2, self.width() - 8, 18), Qt.AlignRight | Qt.AlignVCenter,
+                   f"Output length {fmt_time(self.total())}")
+        if self._drop_index is not None:
+            if self._drop_index < len(self._rects):
+                x = self._rects[self._drop_index].left() - 2
+            else:
+                x = self._rects[-1].right() + 2
+            p.setPen(QPen(QColor(theme.TEXT), 3))
+            p.drawLine(QPointF(x, 18), QPointF(x, self.height() - 26))
+        if self._ghost is not None:
+            _i, gx = self._ghost
+            p.setPen(QPen(QColor(theme.TEXT), 1, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(gx - 20, 22, 40, self.height() - 52))
+
+    # -- helpers
+    def _index_at(self, pos: QPointF) -> int:
+        for i, rect in enumerate(self._rects):
+            if rect.adjusted(-1, 0, 1, 0).contains(pos.x(), rect.center().y()) and \
+                    22 <= pos.y() <= self.height() - 30:
+                return i
+        return -1
+
+    def _insert_index(self, x: float) -> int:
+        for i, rect in enumerate(self._rects):
+            if x < rect.center().x():
+                return i
+        return len(self._rects)
+
+    def _edge(self, i: int, x: float) -> str:
+        rect = self._rects[i]
+        if abs(x - rect.left()) <= self.EDGE:
+            return "left"
+        if abs(x - rect.right()) <= self.EDGE:
+            return "right"
+        return "body"
+
+    # -- mouse
+    def mousePressEvent(self, event) -> None:
+        self.setFocus()
+        i = self._index_at(event.position())
+        if i < 0 or event.button() != Qt.LeftButton:
+            return
+        part = self._edge(i, event.position().x())
+        self._press = (i, part, event.position().x())
+        clip = self.clips[i]
+        self._edge_base = (clip.start, clip.end)
+        self.selected.emit(i)
+
+    def mouseMoveEvent(self, event) -> None:
+        x = event.position().x()
+        if self._press is None or not (event.buttons() & Qt.LeftButton):
+            i = self._index_at(event.position())
+            if i >= 0 and self._edge(i, x) != "body":
+                self.setCursor(Qt.SizeHorCursor)
+            elif i >= 0:
+                self.setCursor(Qt.OpenHandCursor)
+            else:
+                self.setCursor(Qt.ArrowCursor)
+            return
+        i, part, press_x = self._press
+        clip = self.clips[i]
+        if part == "left":
+            delta = (x - press_x) * self._secs_per_px() * clip.speed
+            self.edgeDragged.emit(i, self._edge_base[0] + delta, self._edge_base[1])
+        elif part == "right":
+            delta = (x - press_x) * self._secs_per_px() * clip.speed
+            self.edgeDragged.emit(i, self._edge_base[0], self._edge_base[1] + delta)
+        elif abs(x - press_x) > 6:
+            self.setCursor(Qt.ClosedHandCursor)
+            self._ghost = (i, x)
+            target = self._insert_index(x)
+            self._drop_index = None if target in (i, i + 1) else target
+            self.update()
 
     def mouseReleaseEvent(self, _event) -> None:
-        self._dragging = False
+        if self._press is not None and self._ghost is not None:
+            i = self._press[0]
+            target = self._drop_index
+            if target is not None:
+                self.reordered.emit(i, target - 1 if target > i else target)
+        self._press, self._ghost, self._drop_index = None, None, None
+        self.setCursor(Qt.ArrowCursor)
+        self.update()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.current >= 0:
+            self.removeRequested.emit(self.current)
+        elif event.key() in (Qt.Key_Left, Qt.Key_Right) and self.clips:
+            step = -1 if event.key() == Qt.Key_Left else 1
+            self.selected.emit(max(0, min(len(self.clips) - 1, self.current + step)))
+        else:
+            super().keyPressEvent(event)
+
+    # -- drops from the seek bar
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasFormat(RANGE_MIME):
+            event.acceptProposedAction()
+
+    def dragMoveEvent(self, event) -> None:
+        if event.mimeData().hasFormat(RANGE_MIME):
+            self._rects = self._layout()
+            self._drop_index = self._insert_index(event.position().x())
+            self.update()
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, _event) -> None:
+        self._drop_index = None
+        self.update()
+
+    def dropEvent(self, event) -> None:
+        if not event.mimeData().hasFormat(RANGE_MIME):
+            return
+        text = bytes(event.mimeData().data(RANGE_MIME)).decode()
+        start, end = (float(v) for v in text.split(","))
+        index = self._insert_index(event.position().x())
+        self._drop_index = None
+        self.update()
+        event.acceptProposedAction()
+        self.rangeDropped.emit(start, end, index)
 
 
 # ------------------------------------------------------------- schedule strip

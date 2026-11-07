@@ -164,6 +164,41 @@ def load_schedule_plan(path: Path) -> SchedulePlan:
     return SchedulePlan(inputs, tuple(segments))
 
 
+def plan_from_clips(
+    clips: Sequence[tuple[Path, float, float] | tuple[Path, float, float, float]],
+) -> SchedulePlan:
+    """Build a cut list: the given sections, in order, as one schedule.
+
+    Each clip is ``(video, start, end)`` or ``(video, start, end, speed)``.
+    The plan's inputs are the distinct videos in order of first use, so the
+    result can be passed straight to ``VideoMerger.merge(..., schedule=...)``.
+    """
+    if not clips:
+        raise MergeError("Provide at least one clip.")
+    if len(clips) > MAX_SEGMENTS:
+        raise MergeError(f"A cut list can contain at most {MAX_SEGMENTS} clips.")
+    inputs: list[Path] = []
+    segments: list[Segment] = []
+    for number, clip in enumerate(clips, start=1):
+        path, start, end = clip[0], clip[1], clip[2]
+        speed = clip[3] if len(clip) > 3 else 1.0
+        if not all(_is_finite_number(value) for value in (start, end, speed)):
+            raise MergeError(f"Clip {number} must use finite numbers.")
+        if start < 0 or end <= start:
+            raise MergeError(
+                f"Clip {number} must have start >= 0 and end after start."
+            )
+        resolved = Path(path).expanduser().resolve()
+        if resolved not in inputs:
+            inputs.append(resolved)
+        segments.append(
+            Segment(inputs.index(resolved), float(start), float(end - start), float(speed))
+        )
+    if len(inputs) < 2:
+        raise MergeError("A cut list needs clips from at least two different videos.")
+    return SchedulePlan(tuple(inputs), tuple(segments))
+
+
 def _same_path(first: Path, second: Path) -> bool:
     return os.path.normcase(str(first.resolve())) == os.path.normcase(
         str(second.resolve())

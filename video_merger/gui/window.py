@@ -55,10 +55,12 @@ from video_merger.desktop.options import (
 from video_merger.gui import theme
 from video_merger.gui.job import (
     PIP_PRESETS,
+    CutClip,
     Job,
     check_job_files,
     interleave_schedule,
     pip_inputs,
+    prepare_cut_job,
     prepare_job,
     resolution_for,
 )
@@ -66,6 +68,7 @@ from video_merger.gui.player import PlayerPane
 from video_merger.gui.widgets import (
     VIDEO_EXTENSIONS,
     Collapsible,
+    CutStrip,
     InputList,
     LayoutPreview,
     NumberSpin,
@@ -86,6 +89,9 @@ from video_merger.gui.workers import (
 )
 from video_merger.media import VideoInfo
 from video_merger.models import ENCODING_PRESETS, MergeError, Segment
+from video_merger.schedule_plan import load_schedule_plan, plan_from_clips, save_schedule_plan
+
+MODE_PAGES = ("interleave", "cuts", "split", "pip")
 
 COLOR_LABELS = {
     "brightness": ("Brightness", -1.0, 1.0, 0.01, 0.0),
@@ -151,6 +157,9 @@ class MainWindow(QMainWindow):
         self.thumbs: dict[Path, QImage] = {}
         self.selected: Path | None = None
         self.schedule: tuple[Segment, ...] = ()
+        self.cuts: list[CutClip] = []
+        self.cut_index = -1
+        self.cut_mode = False
         self._schedule_key: object = None
         self._loading = False
         self._setters: dict[str, Callable[[Any], None]] = {}
@@ -230,7 +239,8 @@ class MainWindow(QMainWindow):
         title = QLabel("Video Merger")
         title.setStyleSheet("font-size:16px;font-weight:700;")
         self.mode_switch = Segmented(
-            [("interleave", "Interleave"), ("split", "Split screen"), ("pip", "Picture in picture")]
+            [("interleave", "Interleave"), ("cuts", "Cut list"), ("split", "Split screen"),
+             ("pip", "Picture in picture")]
         )
         self.mode_switch.currentChanged.connect(self._mode_changed)
         header.addWidget(title)
@@ -357,6 +367,18 @@ class MainWindow(QMainWindow):
         ll.addWidget(self.layout_preview, 1)
         self.bottom_stack.addWidget(schedule_page)
         self.bottom_stack.addWidget(layout_page)
+        cuts_page_widget = QWidget()
+        cl = QVBoxLayout(cuts_page_widget)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(heading("Cut list"))
+        self.cut_strip = CutStrip()
+        self.cut_strip.selected.connect(self._cut_selected)
+        self.cut_strip.reordered.connect(self._cut_reorder)
+        self.cut_strip.edgeDragged.connect(self._cut_edge)
+        self.cut_strip.rangeDropped.connect(self._cut_dropped)
+        self.cut_strip.removeRequested.connect(self._cut_remove)
+        cl.addWidget(self.cut_strip, 1)
+        self.bottom_stack.addWidget(cuts_page_widget)
         splitter.addWidget(_panel(self.bottom_stack))
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 1)
@@ -463,6 +485,7 @@ class MainWindow(QMainWindow):
         common = _form()
         self.speed_spin = self.num("speed", 0.1, 8.0, 0.1, 2, " ×")
         common.addRow("Playback speed", self.speed_spin)
+        self.common_form = common
         layout.addLayout(common)
 
         self.mode_stack = QStackedWidget()
@@ -486,6 +509,51 @@ class MainWindow(QMainWindow):
         adv.body_layout.addLayout(aform)
         il.addWidget(adv)
         il.addStretch(1)
+        # --- cut list
+        cuts_page, kl = _page()
+        kl.setContentsMargins(0, 0, 0, 0)
+        kl.addWidget(hint(
+            "Build the video clip by clip, in the order you want. Drag across a video's "
+            "timeline to select a section, then drop it into the strip below the player "
+            "(or press Add to cut list). Mix sections from different videos freely."))
+        kl.addWidget(heading("Selected clip"))
+        self.cut_title = QLabel("Nothing selected")
+        self.cut_title.setObjectName("muted")
+        self.cut_title.setWordWrap(True)
+        kl.addWidget(self.cut_title)
+        form = _form()
+        self.cut_start = NumberSpin(0, 86400, 0.1, 2, " s")
+        self.cut_end = NumberSpin(0, 86400, 0.1, 2, " s")
+        self.cut_speed = NumberSpin(0.1, 8, 0.1, 2, " ×")
+        for spin in (self.cut_start, self.cut_end, self.cut_speed):
+            spin.valueChanged.connect(self._cut_fields_changed)
+        form.addRow("Start", self.cut_start)
+        form.addRow("End", self.cut_end)
+        form.addRow("Speed", self.cut_speed)
+        kl.addLayout(form)
+        row = QHBoxLayout()
+        self.cut_duplicate = QPushButton("Duplicate")
+        self.cut_duplicate.clicked.connect(self._cut_duplicate)
+        self.cut_remove = QPushButton("Remove")
+        self.cut_remove.clicked.connect(lambda: self._cut_remove(self.cut_index))
+        row.addWidget(self.cut_duplicate)
+        row.addWidget(self.cut_remove)
+        row.addStretch(1)
+        kl.addLayout(row)
+        kadv = Collapsible("Save or load a cut list")
+        krow = QHBoxLayout()
+        save_cuts = QPushButton("Save…")
+        save_cuts.clicked.connect(self._save_cuts)
+        load_cuts = QPushButton("Load…")
+        load_cuts.clicked.connect(self._load_cuts)
+        krow.addWidget(save_cuts)
+        krow.addWidget(load_cuts)
+        krow.addStretch(1)
+        kadv.body_layout.addLayout(krow)
+        kadv.body_layout.addWidget(hint("Cut lists are saved as schedule plans, so they also "
+                                        "work with --import-plan on the command line."))
+        kl.addWidget(kadv)
+        kl.addStretch(1)
         # --- split
         split, sl = _page()
         sl.setContentsMargins(0, 0, 0, 0)
@@ -541,7 +609,7 @@ class MainWindow(QMainWindow):
         pl.addWidget(padv)
         pl.addWidget(hint("Drag the overlay in the layout preview to place it freely."))
         pl.addStretch(1)
-        for page_widget in (inter, split, pip):
+        for page_widget in (inter, cuts_page, split, pip):
             self.mode_stack.addWidget(page_widget)
         layout.addWidget(self.mode_stack)
         layout.addStretch(1)
@@ -794,8 +862,8 @@ class MainWindow(QMainWindow):
             self.state = {**DEFAULT_STATE, **state}
             for key, setter in self._setters.items():
                 setter(self.state.get(key, DEFAULT_STATE.get(key, "")))
-            self.mode_switch.setCurrent(self.state["mode"])
-            self.mode_stack.setCurrentIndex(["interleave", "split", "pip"].index(self.state["mode"]))
+            self.mode_switch.setCurrent(self.mode)
+            self.mode_stack.setCurrentIndex(MODE_PAGES.index(self.mode))
             preset = str(self.state.get("resolution_preset") or "Auto")
             self.res_preset.setCurrentText(preset if self.res_preset.findText(preset) >= 0 else "Custom")
             self.orientation.setCurrentText(str(self.state.get("orientation") or "Source"))
@@ -819,9 +887,20 @@ class MainWindow(QMainWindow):
     def _schedule_refresh(self) -> None:
         self._refresh_timer.start()
 
+    @property
+    def mode(self) -> str:
+        return "cuts" if self.cut_mode else self.state["mode"]
+
     def _mode_changed(self, mode: str) -> None:
-        self.state["mode"] = mode
-        self.mode_stack.setCurrentIndex(["interleave", "split", "pip"].index(mode))
+        self.cut_mode = mode == "cuts"
+        if not self.cut_mode:
+            self.state["mode"] = mode
+        self.mode_stack.setCurrentIndex(MODE_PAGES.index(mode))
+        if self.cut_mode:
+            self.player.set_add_label("Add to cut list", "Append the selected section to the "
+                                      "cut list, or drag the selection onto the strip")
+        else:
+            self.player.set_add_label("Keep range", "Keep only the selected section in the merge")
         self._refresh()
 
     # ============================================================== inputs
@@ -937,6 +1016,9 @@ class MainWindow(QMainWindow):
         i = self.inputs.index(self.selected)
         path = self.inputs.pop(i)
         self.file_settings.pop(str(path), None)
+        if any(c.path == path for c in self.cuts):
+            self.cuts = [c for c in self.cuts if c.path != path]
+            self.cut_index = min(self.cut_index, len(self.cuts) - 1)
         self.selected = None
         self._rebuild_list(select=self.inputs[min(i, len(self.inputs) - 1)] if self.inputs else None)
 
@@ -1043,11 +1125,155 @@ class MainWindow(QMainWindow):
         self.trim_list.clear()
         for a, b in ranges:
             self.trim_list.addItem(f"{fmt_time(a)}  →  {fmt_time(b)}   ({b - a:.1f}s)")
+        if self.cut_mode:  # show which parts of this video the cut list uses
+            ranges = [(c.start, c.end) for c in self.cuts if c.path == self.selected]
         self.player.set_ranges(ranges)
 
     def _range_added(self, start: float, end: float) -> None:
+        if self.cut_mode:
+            self._add_cut(start, end, None)
+            return
         self._store_ranges(sorted([*self._ranges(), (start, end)]))
         self.tabs.setCurrentIndex(1)
+
+    # ------------------------------------------------------------ cut list
+    def _source_duration(self, path: Path) -> float | None:
+        info = self.infos.get(path)
+        return info.duration if info else None
+
+    def _add_cut(self, start: float, end: float, index: int | None) -> None:
+        path = self.player.path or self.selected
+        if path is None:
+            return
+        limit = self._source_duration(path)
+        if limit is not None:
+            end = min(end, limit)
+        if end - start < 0.1:
+            return
+        position = len(self.cuts) if index is None else max(0, min(index, len(self.cuts)))
+        self.cuts.insert(position, CutClip(path, start, end))
+        self.cut_index = position
+        self._after_cuts_changed()
+
+    def _after_cuts_changed(self) -> None:
+        self._refresh_cuts()
+        self._schedule_refresh()
+
+    def _refresh_cuts(self) -> None:
+        colors = [series_color(self.inputs.index(c.path) if c.path in self.inputs else 0)
+                  for c in self.cuts]
+        self.cut_strip.set_clips(self.cuts, colors, [c.path.name for c in self.cuts],
+                                 self.cut_index)
+        clip = self.cuts[self.cut_index] if 0 <= self.cut_index < len(self.cuts) else None
+        self._loading = True
+        try:
+            for spin in (self.cut_start, self.cut_end, self.cut_speed):
+                spin.setEnabled(clip is not None)
+            self.cut_duplicate.setEnabled(clip is not None)
+            self.cut_remove.setEnabled(clip is not None)
+            if clip is None:
+                self.cut_title.setText("Nothing selected")
+            else:
+                self.cut_title.setText(f"{self.cut_index + 1}. {clip.path.name}")
+                self.cut_start.setValue(clip.start)
+                self.cut_end.setValue(clip.end)
+                self.cut_speed.setValue(clip.speed)
+        finally:
+            self._loading = False
+        if self.cut_mode:
+            self._populate_ranges()
+
+    def _cut_selected(self, index: int) -> None:
+        if not 0 <= index < len(self.cuts):
+            return
+        self.cut_index = index
+        clip = self.cuts[index]
+        if clip.path != self.selected and clip.path in self.inputs:
+            self.list.setCurrentRow(self.inputs.index(clip.path))
+        self._refresh_cuts()
+        QTimer.singleShot(250, lambda: self.player.seek_to(clip.start))
+
+    def _cut_reorder(self, source: int, target: int) -> None:
+        clip = self.cuts.pop(source)
+        self.cuts.insert(target, clip)
+        self.cut_index = target
+        self._after_cuts_changed()
+
+    def _cut_edge(self, index: int, start: float, end: float) -> None:
+        if not 0 <= index < len(self.cuts):
+            return
+        clip = self.cuts[index]
+        limit = self._source_duration(clip.path)
+        start = max(0.0, start)
+        end = min(end, limit) if limit is not None else end
+        if end - start < 0.1:
+            return
+        clip.start, clip.end = start, end
+        self.cut_index = index
+        self._after_cuts_changed()
+
+    def _cut_dropped(self, start: float, end: float, index: int) -> None:
+        self._add_cut(start, end, index)
+
+    def _cut_remove(self, index: int) -> None:
+        if 0 <= index < len(self.cuts):
+            del self.cuts[index]
+            self.cut_index = min(index, len(self.cuts) - 1)
+            self._after_cuts_changed()
+
+    def _cut_duplicate(self) -> None:
+        if 0 <= self.cut_index < len(self.cuts):
+            c = self.cuts[self.cut_index]
+            self.cuts.insert(self.cut_index + 1, CutClip(c.path, c.start, c.end, c.speed))
+            self.cut_index += 1
+            self._after_cuts_changed()
+
+    def _cut_fields_changed(self, _value: float) -> None:
+        if self._loading or not 0 <= self.cut_index < len(self.cuts):
+            return
+        clip = self.cuts[self.cut_index]
+        start, end, speed = self.cut_start.value(), self.cut_end.value(), self.cut_speed.value()
+        limit = self._source_duration(clip.path)
+        if limit is not None:
+            end = min(end, limit)
+        if end - start >= 0.1:
+            clip.start, clip.end = start, end
+        clip.speed = speed
+        self._after_cuts_changed()
+
+    def _save_cuts(self) -> None:
+        try:
+            plan = plan_from_clips([(c.path, c.start, c.end, c.speed) for c in self.cuts])
+        except MergeError as exc:
+            QMessageBox.warning(self, "Save cut list", str(exc))
+            return
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Save cut list", "cut-list.json", "Plans (*.json)")
+        if chosen:
+            try:
+                save_schedule_plan(Path(chosen), plan.inputs, plan.segments, overwrite=True)
+            except MergeError as exc:
+                QMessageBox.warning(self, "Save cut list", str(exc))
+
+    def _load_cuts(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self, "Load cut list", "", "Plans (*.json);;All files (*.*)")
+        if not chosen:
+            return
+        try:
+            plan = load_schedule_plan(Path(chosen))
+        except MergeError as exc:
+            QMessageBox.warning(self, "Load cut list", str(exc))
+            return
+        self._add_paths([p for p in plan.inputs if p.is_file()])
+        self.cuts = [
+            CutClip(plan.inputs[s.source_index], s.start, s.start + s.duration, s.speed)
+            for s in plan.segments
+        ]
+        self.cut_index = 0 if self.cuts else -1
+        self.mode_switch.setCurrent("cuts")
+        self._mode_changed("cuts")
+        self._after_cuts_changed()
 
     def _remove_range(self) -> None:
         row = self.trim_list.currentRow()
@@ -1261,10 +1487,12 @@ class MainWindow(QMainWindow):
 
     # =============================================================== refresh
     def _refresh(self) -> None:
-        mode = self.state["mode"]
+        mode = self.mode
         n = len(self.inputs)
         self.count_label.setText(f"{n} video{'s' if n != 1 else ''}" if n else "")
-        self.bottom_stack.setCurrentIndex(0 if mode == "interleave" else 1)
+        self.bottom_stack.setCurrentIndex({"interleave": 0, "cuts": 2}.get(mode, 1))
+        self.common_form.setRowVisible(0, mode != "cuts")
+        self._refresh_cuts()
         self.layout_heading.setText("LAYOUT" if mode == "split" else "PICTURE IN PICTURE")
         self.shuffle_button.setVisible(self.state["strategy"] == "random" and mode == "interleave")
         self._sync_clip_visibility(mode)
@@ -1277,11 +1505,13 @@ class MainWindow(QMainWindow):
         job: Job | None = None
         problem = ""
         try:
-            job = prepare_job(self.inputs, self.state, self.file_settings)
+            job = self._build_job()
         except (MergeError, ValueError, OSError) as exc:
             problem = str(exc)
         if mode == "interleave":
             self._refresh_schedule(job, problem)
+        elif mode == "cuts":
+            pass
         else:
             self._refresh_layout(job, problem, mode)
 
@@ -1295,12 +1525,16 @@ class MainWindow(QMainWindow):
             self.status.style().unpolish(self.status)
             self.status.style().polish(self.status)
             self.render_button.setEnabled(job is not None)
-        total = self.schedule_bar.total() if mode == "interleave" and self.schedule else 0
+        total = (self.cut_strip.total() if mode == "cuts"
+                 else self.schedule_bar.total() if mode == "interleave" and self.schedule else 0)
         self.summary.setText(f"Output ≈ {fmt_time(total)}" if total else "")
 
     def _ready_message(self, mode: str) -> str:
-        label = {"interleave": "Interleave", "split": "Split screen", "pip": "Picture in picture"}[mode]
-        return f"Ready · {label} · {len(self.inputs)} videos"
+        label = {"interleave": "Interleave", "cuts": "Cut list", "split": "Split screen",
+                 "pip": "Picture in picture"}[mode]
+        count = len(self.cuts) if mode == "cuts" else len(self.inputs)
+        unit = "clips" if mode == "cuts" else "videos"
+        return f"Ready · {label} · {count} {unit}"
 
     def _sync_clip_visibility(self, mode: str) -> None:
         show = {
@@ -1435,7 +1669,7 @@ class MainWindow(QMainWindow):
             job = self._checked_job({"overwrite": True})
             if job is None:
                 return
-        schedule = None
+        schedule = job.schedule
         if job.mode == "interleave":
             self._refresh_timer.stop()
             self._refresh()
@@ -1454,9 +1688,18 @@ class MainWindow(QMainWindow):
         self._set_busy(True)
         worker.start()
 
+    def _build_job(self, overrides: dict[str, Any] | None = None) -> Job:
+        state = {**self.state, **(overrides or {})}
+        if self.cut_mode:
+            if not self.cuts:
+                raise MergeError("Add clips to the cut list: drag across a video's timeline "
+                                 "to select a section, then drop it on the strip.")
+            return prepare_cut_job(self.cuts, state, self.file_settings)
+        return prepare_job(self.inputs, state, self.file_settings)
+
     def _checked_job(self, overrides: dict[str, Any] | None = None) -> Job | None:
         try:
-            job = prepare_job(self.inputs, {**self.state, **(overrides or {})}, self.file_settings)
+            job = self._build_job(overrides)
             check_job_files(job)
             return job
         except (MergeError, ValueError, OSError) as exc:
@@ -1521,7 +1764,7 @@ class MainWindow(QMainWindow):
         job = self._checked_job()
         if job is None:
             return
-        schedule = None
+        schedule = job.schedule
         if job.mode == "interleave":
             self._refresh()
             schedule = self.schedule or None
@@ -1608,6 +1851,7 @@ class MainWindow(QMainWindow):
         self.errors.clear()
         self.thumbs.clear()
         self.selected = None
+        self.cuts, self.cut_index, self.cut_mode = [], -1, False
         self._schedule_key = None
         self._apply_state(state)
         for p in self.inputs:

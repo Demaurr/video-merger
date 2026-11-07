@@ -57,12 +57,14 @@ class PlayerPane(QWidget):
         self.time_label = QLabel("0:00.00 / 0:00.00")
         self.time_label.setObjectName("muted")
         self.seek = SeekBar()
+        self.seek.setToolTip("Click to jump · drag the empty track to select a section · "
+                             "drag the handles to adjust · right-click to clear")
         back = self._tool("⏮", "Back one frame (←)")
         forward = self._tool("⏭", "Forward one frame (→)")
-        self.mark_in = self._tool("[ In", "Set trim start at the playhead (I)")
-        self.mark_out = self._tool("Out ]", "Set trim end at the playhead (O)")
+        self.mark_in = self._tool("[ In", "Set the selection start at the playhead (I)")
+        self.mark_out = self._tool("Out ]", "Set the selection end at the playhead (O)")
         self.add_range = QPushButton("Keep range")
-        self.add_range.setToolTip("Keep only the section between In and Out in the merge")
+        self.add_range.setToolTip("Keep only the selected section in the merge")
         self.add_range.setEnabled(False)
 
         controls = QHBoxLayout()
@@ -89,6 +91,7 @@ class PlayerPane(QWidget):
         self.mark_out.clicked.connect(self.set_out)
         self.add_range.clicked.connect(self._emit_range)
         self.seek.seekRequested.connect(self.seek_to)
+        self.seek.selectionChanged.connect(self._update_add)
         self.player.positionChanged.connect(self._position)
         self.player.durationChanged.connect(self._duration)
         self.player.playbackStateChanged.connect(self._state)
@@ -105,8 +108,7 @@ class PlayerPane(QWidget):
     def load(self, path: Path | None, duration: float = 0.0, fps: float | None = None) -> None:
         self.player.pause()
         self.path = path
-        self.seek.mark_in = self.seek.mark_out = None
-        self._update_add()
+        self.seek.set_selection(None, None)
         if path is None:
             self.player.setSource(QUrl())
             self.duration = 0.0
@@ -154,28 +156,32 @@ class PlayerPane(QWidget):
 
     def set_in(self) -> None:
         if self.path is not None:
-            self.seek.mark_in = self.player.position() / 1000
-            self.seek.update()
-            self._update_add()
+            now = self.player.position() / 1000
+            end = self.seek.mark_out
+            self.seek.set_selection(now, end if end is not None and end > now else None)
 
     def set_out(self) -> None:
         if self.path is not None:
-            self.seek.mark_out = self.player.position() / 1000
-            self.seek.update()
-            self._update_add()
+            now = self.player.position() / 1000
+            start = self.seek.mark_in
+            self.seek.set_selection(start if start is not None and start < now else None, now)
+
+    def set_selection(self, start: float | None, end: float | None) -> None:
+        self.seek.set_selection(start, end)
+
+    def set_add_label(self, text: str, tip: str) -> None:
+        self.add_range.setText(text)
+        self.add_range.setToolTip(tip)
 
     # -------------------------------------------------------------- internal
     def _update_add(self) -> None:
-        a, b = self.seek.mark_in, self.seek.mark_out
-        self.add_range.setEnabled(a is not None and b is not None and b > a)
+        self.add_range.setEnabled(self.seek.selection() is not None)
 
     def _emit_range(self) -> None:
-        a, b = self.seek.mark_in, self.seek.mark_out
-        if a is not None and b is not None and b > a:
-            self.rangeAdded.emit(a, b)
-            self.seek.mark_in = self.seek.mark_out = None
-            self.seek.update()
-            self._update_add()
+        selection = self.seek.selection()
+        if selection is not None:
+            self.rangeAdded.emit(*selection)
+            self.seek.set_selection(None, None)
 
     def _position(self, ms: int) -> None:
         self.seek.set_state(position=ms / 1000)

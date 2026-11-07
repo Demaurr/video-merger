@@ -28,6 +28,7 @@ from video_merger.models import ColorAdjustment, ENCODING_PRESETS, Segment
 from video_merger.schedule_plan import (
     SchedulePlan,
     load_schedule_plan,
+    plan_from_clips,
     save_schedule_plan,
 )
 from video_merger.scheduler import validate_schedule
@@ -445,6 +446,40 @@ def _file_trim(value: str) -> tuple[Path, tuple[float, float]]:
     return Path(path_text), (start, end)
 
 
+def _clip(value: str) -> tuple[Path, float, float, float]:
+    path_text, separator, rest = value.rpartition("=")
+    range_text, _, speed_text = rest.partition("@")
+    start_text, range_separator, end_text = range_text.partition(":")
+    if (
+        not separator
+        or not path_text
+        or not range_separator
+        or not start_text
+        or not end_text
+        or ":" in end_text
+    ):
+        raise argparse.ArgumentTypeError(
+            "use the format VIDEO=START:END[@SPEED], for example clip.mp4=10:23"
+        )
+    try:
+        start, end = float(start_text), float(end_text)
+        speed = float(speed_text) if speed_text else 1.0
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "clip start, end, and speed must be numbers"
+        ) from exc
+    if (
+        not all(math.isfinite(number) for number in (start, end, speed))
+        or start < 0
+        or end <= start
+        or speed <= 0
+    ):
+        raise argparse.ArgumentTypeError(
+            "clip times must be finite, with start >= 0, end > start, and speed > 0"
+        )
+    return Path(path_text), start, end, speed
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="video-merger",
@@ -543,6 +578,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="VIDEO=START:END",
         help="include only the selected time range from an input video (repeatable)",
+    )
+    parser.add_argument(
+        "--clip",
+        action="append",
+        type=_clip,
+        default=[],
+        metavar="VIDEO=START:END[@SPEED]",
+        help=(
+            "add one section to an ordered cut list (repeatable); the merged "
+            "video plays the clips exactly in the order given, so a 10-23 s "
+            "section of one video can be placed between sections of another"
+        ),
     )
     parser.add_argument(
         "--split",
@@ -1003,6 +1050,10 @@ def _serialized_profile_value(dest: str, value: object) -> object:
         ]
     if dest == "inputs" and isinstance(value, list):
         return [str(item) for item in value]
+    if dest == "clip":
+        return [
+            f"{path}={start}:{end}@{speed}" for path, start, end, speed in value
+        ]
     if dest in {"file_interval", "file_speed", "weight", "trim"}:
         serialized = []
         for path, setting in value:
@@ -1565,8 +1616,12 @@ def _format_merge_info(
             "",
             "Merge settings:",
             *(
-                [f"Schedule source: imported plan ({args.import_plan})"]
-                if args.import_plan is not None
+                [
+                    "Schedule source: ordered cut list (--clip)"
+                    if getattr(args, "clip", None)
+                    else f"Schedule source: imported plan ({args.import_plan})"
+                ]
+                if args.import_plan is not None or getattr(args, "clip", None)
                 else [f"Interleaving strategy: {options.strategy.value}"]
             ),
             "Input order: "
@@ -1719,7 +1774,7 @@ def _run_main(
         ):
             message = (
                 "section intervals, trims, speeds, weights, strategy, and input "
-                "order are already fixed by --import-plan."
+                "order are already fixed by --import-plan or --clip."
             )
             if logger is not None:
                 logger.error("%s", message)
@@ -1919,8 +1974,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         split_mode = args.split_screen
+        if args.clip and (args.import_plan is not None or split_mode or args.pip_mode):
+            parser.error(
+                "--clip cannot be combined with --import-plan, --split, or --pip"
+            )
         imported_plan = (
-            load_schedule_plan(args.import_plan)
+            plan_from_clips(args.clip)
+            if args.clip
+            else load_schedule_plan(args.import_plan)
             if args.import_plan is not None and not split_mode
             else None
         )
