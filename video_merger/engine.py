@@ -1,20 +1,23 @@
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from collections import deque
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from video_merger.filters import _filter_graph
-from video_merger.media import MediaError, probe_audio, probe_video
+from video_merger.media import MediaError, probe_audio, probe_audio_duration, probe_video
 from video_merger.models import (
     AudioMode,
     FitMode,
     InterleaveStrategy,
+    MergeCancelled,
     MergeError,
     MergeOptions,
     ProgressCallback,
@@ -23,6 +26,20 @@ from video_merger.models import (
 )
 from video_merger.schedule_plan import save_schedule_plan
 from video_merger.scheduler import build_schedule, validate_schedule
+
+# FFmpeg is stopped if its output time stops advancing. Once frames are flowing
+# even a 4K picture-in-picture render crawling at 0.02x moves on within seconds,
+# so a minute of silence means a wedged process. Before the first frame the
+# graph may still be initialising (thousands of segments take ~50 s), so that
+# phase gets a much longer allowance. A stalled attempt is retried once because
+# FFmpeg occasionally deadlocks when it has to loop an audio input under load.
+STALL_TIMEOUT_SECONDS = 60.0
+STARTUP_STALL_TIMEOUT_SECONDS = 300.0
+STALL_RETRIES = 1
+
+
+class _FFmpegStalled(MergeError):
+    """FFmpeg stayed alive but stopped making progress."""
 
 
 class VideoMerger:
@@ -40,7 +57,16 @@ class VideoMerger:
         log_callback: Callable[[str], None] | None = None,
         schedule: Sequence[Segment] | None = None,
         export_plan: Path | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
+        """Merge ``inputs`` into ``output``.
+
+        Setting ``cancel_event`` from any thread stops the merge promptly: the
+        FFmpeg process is terminated, every temporary file (including the
+        partially written output) is removed, an existing output is left
+        untouched, and :class:`MergeCancelled` is raised.
+        """
+        _raise_if_cancelled(cancel_event)
         if len(inputs) < 2:
             raise MergeError("Provide at least two input videos.")
         if self.options.pip_mode and len(inputs) != 2:
@@ -277,12 +303,14 @@ class VideoMerger:
             )
             os.close(output_fd)
             temporary_output = Path(temporary_name)
+            _raise_if_cancelled(cancel_event)
+            # The filter script is only read by FFmpeg, so keep it out of the
+            # user's output folder.
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
                 suffix=".txt",
                 prefix="video-merger-",
-                dir=output.parent,
                 delete=False,
             ) as filter_file:
                 filter_file.write(filter_graph)
@@ -291,6 +319,7 @@ class VideoMerger:
             command = [
                 self.options.ffmpeg,
                 "-hide_banner",
+                "-nostdin",  # never read the terminal / parent's stdin
                 "-loglevel",
                 "warning",
                 "-y",
@@ -304,7 +333,14 @@ class VideoMerger:
                     command.extend(["-stream_loop", "-1"])
                 command.extend(["-i", str(path)])
             if audio_track is not None and include_audio:
-                command.extend(["-stream_loop", "-1", "-i", str(audio_track)])
+                loops = _audio_loop_count(
+                    probe_audio_duration(audio_track, self.options.ffprobe),
+                    self.options.audio_start
+                    + max(0.0, total_duration - self.options.audio_delay),
+                )
+                if loops:
+                    command.extend(["-stream_loop", str(loops)])
+                command.extend(["-i", str(audio_track)])
             command.extend(["-filter_complex_script", str(filter_path), "-map", "[outv]"])
             if include_audio:
                 command.extend(["-map", "[outa]"])
@@ -341,12 +377,22 @@ class VideoMerger:
             }:
                 command.extend(["-movflags", "+faststart"])
             command.append(str(temporary_output))
-            _run_ffmpeg(
-                command,
-                total_duration,
-                progress_callback,
-                log_callback,
-            )
+            for attempt in range(STALL_RETRIES + 1):
+                try:
+                    _run_ffmpeg(
+                        command,
+                        total_duration,
+                        progress_callback,
+                        log_callback,
+                        cancel_event,
+                    )
+                    break
+                except _FFmpegStalled:
+                    if attempt == STALL_RETRIES:
+                        raise
+                    if log_callback is not None:
+                        log_callback("FFmpeg stopped responding; retrying once.")
+            _raise_if_cancelled(cancel_event)  # never publish after a cancel
             if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
                 raise MergeError("FFmpeg completed without creating a valid output file.")
 
@@ -370,6 +416,35 @@ def _same_path(first: Path, second: Path) -> bool:
     )
 
 
+def _audio_loop_count(track_duration: float | None, needed: float) -> int:
+    """How many times FFmpeg must repeat an audio track to cover ``needed`` seconds.
+
+    0 when the track is already long enough (the common case: no looping, so no
+    endless input stream for FFmpeg to juggle); -1 (loop forever) only when the
+    length is unknown.
+    """
+    if track_duration is None:
+        return -1
+    if track_duration >= needed + 0.25:
+        return 0
+    return max(1, math.ceil(needed / track_duration))
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise MergeCancelled("The merge was cancelled.")
+
+
+def _stop_process(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
 def _preview_output_path(output: Path) -> Path:
     return output.with_name(f"{output.stem}_preview{output.suffix}")
 
@@ -379,10 +454,13 @@ def _run_ffmpeg(
     total_duration: float,
     progress_callback: ProgressCallback | None,
     log_callback: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
+    _raise_if_cancelled(cancel_event)
     try:
         process = subprocess.Popen(
             [*command, "-progress", "pipe:1", "-nostats"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -409,6 +487,30 @@ def _run_ffmpeg(
 
     stderr_thread = threading.Thread(target=collect_errors, daemon=True)
     stderr_thread.start()
+    finished = threading.Event()
+    stalled = threading.Event()
+    best_time = [-1.0]
+    last_advance = [time.monotonic()]
+
+    def watch() -> None:
+        # Polls so a cancel is honoured even while FFmpeg is silent, and so a
+        # wedged FFmpeg (alive, but its output time no longer advancing) is stopped.
+        while not finished.is_set():
+            if cancel_event is not None and cancel_event.wait(0.1):
+                _stop_process(process)
+                return
+            if cancel_event is None:
+                finished.wait(0.1)
+            limit = (
+                STALL_TIMEOUT_SECONDS if best_time[0] > 0 else STARTUP_STALL_TIMEOUT_SECONDS
+            )
+            if time.monotonic() - last_advance[0] > limit:
+                stalled.set()
+                _stop_process(process)
+                return
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
 
     try:
         if progress_callback is not None:
@@ -433,6 +535,9 @@ def _run_ffmpeg(
                     ) / 1_000_000
                 except ValueError:
                     current_time = 0.0
+            if current_time > best_time[0]:
+                best_time[0] = current_time
+                last_advance[0] = time.monotonic()
             speed = progress_values.get("speed", "").strip()
             if progress_callback is not None:
                 progress_callback(
@@ -449,8 +554,18 @@ def _run_ffmpeg(
         process.wait()
         raise
     finally:
+        finished.set()
         stderr_thread.join()
+        watcher.join(timeout=5)
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
 
+    _raise_if_cancelled(cancel_event)
+    if stalled.is_set():
+        raise _FFmpegStalled(
+            "FFmpeg stopped making progress and was stopped. No output was written."
+        )
     if return_code:
         detail = "\n".join(error_lines) or "FFmpeg returned an error."
         raise MergeError(f"FFmpeg could not create the output: {detail}")
@@ -497,6 +612,7 @@ def merge_videos(
     log_callback: Callable[[str], None] | None = None,
     schedule: Sequence[Segment] | None = None,
     export_plan: Path | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     options = MergeOptions(
         default_interval=interval,
@@ -536,4 +652,5 @@ def merge_videos(
         log_callback=log_callback,
         schedule=schedule,
         export_plan=export_plan,
+        cancel_event=cancel_event,
     )

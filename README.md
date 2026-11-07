@@ -64,6 +64,44 @@ canvas), and drag the overlay to position it. File > Export as CLI profile
 writes `config/NAME.json` for `video-merger --profile NAME`, and Import CLI
 profile loads one back into the app.
 
+### Preview before saving
+
+**Preview** (`Ctrl+P`) renders a quick, low-resolution draft into a temporary
+folder and plays it in a window. Nothing is written to your output location
+until you choose *Render full quality*; *Save draft copy* keeps the draft and
+*Discard* deletes it. The preview uses the same schedule and settings as the
+final render, including a hand-edited timeline.
+
+## Engine behaviour
+
+- **Cancellation.** `VideoMerger.merge(..., cancel_event=threading.Event())`
+  (also accepted by `merge_videos`) stops a render promptly when the event is
+  set: FFmpeg is terminated, temporary files are removed, an existing output is
+  left untouched, and `MergeCancelled` (a `MergeError`) is raised. The CLI turns
+  Ctrl+C into exit code 130 with the same cleanup.
+- **Stall protection.** FFmpeg is watched while it renders. If its output time
+  stops advancing (60 s once frames are flowing, 5 min while a large graph is
+  still starting up) it is stopped and the render is retried once, then fails
+  with a clear error instead of hanging forever. This exists because FFmpeg was
+  observed to deadlock in about 5% of renders under heavy CPU load when it had to
+  loop an audio track. Audio tracks that are already long enough are no longer
+  looped at all, and shorter ones are repeated a finite number of times.
+- **Temporary files.** FFmpeg writes to a hidden `.NAME.XXXX.partial.EXT` file
+  next to the output and only moves it into place on success, so a failed or
+  cancelled render never leaves a half-written file or clobbers an existing
+  one. The filter script lives in the system temp folder
+  (`video-merger-*.txt`) and is always deleted. Only a hard kill of the Python
+  process (power loss, `taskkill /f`) can leave these behind; they are safe to
+  delete.
+- **Profile compatibility.** CLI profiles (`config/NAME.json`) store a
+  `schema_version`. Profiles written before versioning load unchanged, and a
+  profile from a newer release is refused with a message to update instead of
+  failing on unknown settings. Desktop profiles and schedule plans carry their
+  own version fields.
+- **Known limitation.** In split-screen mode a looped short clip can hold one
+  frame at each loop point when its AAC audio track is slightly longer than its
+  video; picture and sound stay together, but the loop is not frame-exact.
+
 ## Desktop tester (Tkinter, legacy)
 
 The desktop tester provides a native window for organizing inputs, adjusting
@@ -98,8 +136,9 @@ input order change. Reorder inputs by dragging them in the list.
 Settings live in a panel to the right; the Clip, Layout, Audio, Color, and
 Output sections include per-video and global options. Desktop profiles save
 the input order and settings under `config/desktop_profiles/`. Rendering runs
-in the background and reports progress, log output, and errors. The current
-merger API does not provide a safe render-cancellation operation.
+in the background and reports progress, log output, and errors. The merger engine
+now supports cancellation (see below), but this legacy window has no Cancel
+button yet.
 
 Build an ordered cut list with repeatable `--clip "VIDEO=START:END[@SPEED]"`
 options. The merged video plays the clips exactly in the order given, so a

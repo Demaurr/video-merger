@@ -108,6 +108,19 @@ class WindowTests(unittest.TestCase):
     def make_window(self):
         from video_merger.gui.window import MainWindow
 
+        from unittest import mock
+        from PySide6.QtWidgets import QMessageBox
+
+        # Modal boxes would block an unattended test forever; answer them instead.
+        for name, answer in (("warning", QMessageBox.Ok), ("critical", QMessageBox.Ok),
+                             ("information", QMessageBox.Ok), ("question", QMessageBox.Yes)):
+            patcher = mock.patch.object(QMessageBox, name, return_value=answer)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(QMessageBox, "exec", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
         window = MainWindow()
         window.settings.clear()
         window._add_paths(list(self.clips))
@@ -185,6 +198,73 @@ class WindowTests(unittest.TestCase):
         worker.wait(30000)
         pump(100)
         self.assertEqual(cancelled, [True])
+
+    def _run_preview(self, window, choice: str):
+        """Start a preview with the dialog replaced by a stub that records what it saw."""
+        import tempfile as _tempfile
+        from unittest import mock
+
+        seen = {}
+
+        class StubDialog:
+            def __init__(self, path, target_name, parent=None):
+                seen["path"] = Path(path)
+                seen["existed"] = Path(path).is_file()
+                seen["target"] = target_name
+                self.choice = choice
+
+            def exec(self):
+                return 0
+
+            def deleteLater(self):
+                pass
+
+        with mock.patch("video_merger.gui.window.PreviewDialog", StubDialog):
+            window._start_render(preview=True)
+            for _ in range(300):
+                pump(100)
+                if window._render is None and "path" in seen:
+                    break
+            pump(500)
+        self.assertEqual(Path(seen["path"]).parent.parent, Path(_tempfile.gettempdir()))
+        return seen
+
+    def test_preview_renders_to_temp_folder_and_discards_it(self) -> None:
+        window = self.make_window()
+        window.state["output"] = str(self.dir / "never_written.mp4")
+        seen = self._run_preview(window, "discard")
+        self.assertTrue(seen["existed"])
+        self.assertEqual(seen["target"], "never_written.mp4")
+        self.assertFalse(seen["path"].exists(), "temporary preview must be deleted")
+        self.assertIsNone(window._preview_dir)
+        self.assertEqual(list(self.dir.glob("never_written*")), [])
+
+    def test_preview_then_full_quality_writes_the_chosen_output(self) -> None:
+        window = self.make_window()
+        final = self.dir / "after_preview.mp4"
+        window.state["output"] = str(final)
+        window.state["overwrite"] = True
+        self._run_preview(window, "final")
+        for _ in range(300):
+            pump(100)
+            if final.exists() and window._render is None:
+                break
+        self.assertTrue(final.is_file())
+        self.assertEqual(list(self.dir.glob("after_preview_preview*")), [])
+
+    def test_cancelling_a_preview_leaves_no_temp_folder(self) -> None:
+        window = self.make_window()
+        window.state["output"] = str(self.dir / "cancelled_preview.mp4")
+        window._start_render(preview=True)
+        folder = Path(window._preview_dir.name)
+        window._cancel_render()
+        for _ in range(100):
+            pump(100)
+            if window._render is None:
+                break
+        pump(300)
+        self.assertFalse(folder.exists())
+        self.assertIsNone(window._preview_dir)
 
     def test_timeline_manual_reorder_is_rendered_and_resets(self) -> None:
         from PySide6.QtCore import QEvent, QPointF, Qt

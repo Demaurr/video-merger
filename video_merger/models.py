@@ -59,6 +59,10 @@ class MergeError(Exception):
     """Raised when videos cannot be merged."""
 
 
+class MergeCancelled(MergeError):
+    """Raised when a merge is stopped through its ``cancel_event``."""
+
+
 @dataclass(frozen=True, slots=True)
 class Segment:
     source_index: int

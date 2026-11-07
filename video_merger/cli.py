@@ -35,6 +35,40 @@ from video_merger.scheduler import validate_schedule
 
 _PROFILE_DIRECTORY = Path("config")
 
+# Bump when the profile layout changes in a way older readers cannot handle,
+# and add the upgrade step to _PROFILE_MIGRATIONS. Profiles written before
+# versioning existed have no "schema_version" and are treated as version 0.
+PROFILE_SCHEMA_VERSION = 1
+
+
+def _migrate_profile_v0(data: dict[str, object]) -> dict[str, object]:
+    """Unversioned profiles: only the old split_order name needs renaming."""
+    if "split_order" in data and "input_order" not in data:
+        data["input_order"] = data.pop("split_order")
+    return data
+
+
+_PROFILE_MIGRATIONS = {0: _migrate_profile_v0}
+
+
+def _upgrade_profile(
+    data: dict[str, object],
+    path: Path,
+) -> dict[str, object]:
+    version = data.pop("schema_version", 0)
+    if type(version) is not int or version < 0:
+        raise MergeError(f"Profile '{path}' has an invalid schema_version.")
+    if version > PROFILE_SCHEMA_VERSION:
+        raise MergeError(
+            f"Profile '{path}' uses schema version {version}, but this version of "
+            f"video-merger only understands up to {PROFILE_SCHEMA_VERSION}. "
+            "Update video-merger to use it."
+        )
+    while version < PROFILE_SCHEMA_VERSION:
+        data = _PROFILE_MIGRATIONS[version](data)
+        version += 1
+    return data
+
 
 class _InfoAction(argparse.Action):
     def __call__(
@@ -967,6 +1001,7 @@ def _load_profile(parser: argparse.ArgumentParser, name: str) -> dict[str, objec
         raise MergeError(f"Profile is not valid UTF-8: '{path}'.") from exc
     if not isinstance(data, dict):
         raise MergeError(f"Profile must contain a JSON object: '{path}'.")
+    data = _upgrade_profile(data, path)
 
     actions = {
         action.dest: action
@@ -1087,9 +1122,12 @@ def _save_profile(
     path = _profile_file(name)
     excluded = {"info", "info_requested", "profile", "save_profile"}
     values = {
-        dest: _serialized_profile_value(dest, value)
-        for dest, value in vars(args).items()
-        if dest not in excluded
+        "schema_version": PROFILE_SCHEMA_VERSION,
+        **{
+            dest: _serialized_profile_value(dest, value)
+            for dest, value in vars(args).items()
+            if dest not in excluded
+        },
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -1919,6 +1957,13 @@ def _run_main(
             ),
             export_plan=args.export_plan if not split_mode else None,
         )
+    except KeyboardInterrupt:
+        # The engine has already stopped FFmpeg and removed its temporary files.
+        print(file=sys.stderr)
+        print(f"{parser.prog}: cancelled", file=sys.stderr)
+        if logger is not None:
+            logger.warning("Merge cancelled by the user.")
+        return 130
     except MergeError as exc:
         if logger is not None:
             logger.error("Merge failed: %s", exc)

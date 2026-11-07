@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -67,6 +69,7 @@ from video_merger.gui.job import (
     resolution_for,
 )
 from video_merger.gui.player import PlayerPane
+from video_merger.gui.preview import PreviewDialog
 from video_merger.gui.widgets import (
     VIDEO_EXTENSIONS,
     Collapsible,
@@ -169,6 +172,8 @@ class MainWindow(QMainWindow):
         self._setters: dict[str, Callable[[Any], None]] = {}
         self._clip_setters: dict[str, Callable[[str], None]] = {}
         self._render: RenderWorker | None = None
+        self._render_is_preview = False
+        self._preview_dir: tempfile.TemporaryDirectory | None = None
         self._inspect: InspectWorker | None = None
         self._pool = QThreadPool.globalInstance()
         self._signals = new_task_signals()
@@ -232,6 +237,7 @@ class MainWindow(QMainWindow):
         add("I", self.player.set_in)
         add("O", self.player.set_out)
         add("Ctrl+Return", self._render_clicked)
+        add("Ctrl+P", self._preview_clicked)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -866,8 +872,10 @@ class MainWindow(QMainWindow):
         self.details_button = QPushButton("Details")
         self.details_button.setToolTip("Show exactly what will be rendered, without rendering")
         self.details_button.clicked.connect(self._show_details)
-        self.preview_check = self.check("preview", "Draft quality")
-        self.preview_check.setToolTip("Render a fast, low-resolution preview copy")
+        self.preview_button = QPushButton("Preview")
+        self.preview_button.setToolTip(
+            "Render a quick draft and watch it before saving anything (Ctrl+P)")
+        self.preview_button.clicked.connect(self._preview_clicked)
         self.render_button = QPushButton("Render")
         self.render_button.setObjectName("primary")
         self.render_button.setMinimumWidth(130)
@@ -875,7 +883,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.status, 1)
         row.addWidget(self.progress)
         row.addWidget(self.details_button)
-        row.addWidget(self.preview_check)
+        row.addWidget(self.preview_button)
         row.addWidget(self.render_button)
         return row
 
@@ -1777,10 +1785,34 @@ class MainWindow(QMainWindow):
         if self._render is not None:
             self._cancel_render()
             return
-        job = self._checked_job()
+        self._start_render(preview=False)
+
+    def _preview_clicked(self) -> None:
+        if self._render is None:
+            self._start_render(preview=True)
+
+    def _discard_preview(self) -> None:
+        folder, self._preview_dir = self._preview_dir, None
+        if folder is not None:
+            try:
+                folder.cleanup()
+            except OSError:
+                shutil.rmtree(folder.name, ignore_errors=True)
+
+    def _start_render(self, preview: bool) -> None:
+        overrides: dict[str, Any] = {}
+        if preview:
+            self._discard_preview()
+            self._preview_dir = tempfile.TemporaryDirectory(prefix="video-merger-preview-")
+            overrides = {
+                "preview": True, "overwrite": True, "export_plan": "", "log_file": "",
+                "output": str(Path(self._preview_dir.name) / "preview.mp4"),
+            }
+        job = self._checked_job(overrides)
         if job is None:
+            self._discard_preview()
             return
-        if job.actual_output.exists() and not job.options.overwrite:
+        if not preview and job.actual_output.exists() and not job.options.overwrite:
             answer = QMessageBox.question(
                 self, "File exists", f"“{job.actual_output.name}” already exists. Replace it?")
             if answer != QMessageBox.Yes:
@@ -1788,6 +1820,7 @@ class MainWindow(QMainWindow):
             job = self._checked_job({"overwrite": True})
             if job is None:
                 return
+        self._render_is_preview = preview
         schedule = job.schedule
         if job.mode == "interleave":
             self._refresh_timer.stop()
@@ -1795,7 +1828,8 @@ class MainWindow(QMainWindow):
             schedule = self.schedule or None
         self.player.pause()
         self.log_panel.clear()
-        self._log(f"Rendering {len(job.inputs)} videos → {job.actual_output}")
+        self._log(f"{'Rendering a preview of' if preview else 'Rendering'} "
+                  f"{len(job.inputs)} videos → {job.actual_output}")
         worker = RenderWorker(job, schedule, self)
         worker.progress.connect(self._render_progress)
         worker.log.connect(self._log)
@@ -1808,7 +1842,8 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _build_job(self, overrides: dict[str, Any] | None = None) -> Job:
-        state = {**self.state, **(overrides or {})}
+        # Final renders are never drafts; the Preview button asks for one explicitly.
+        state = {**self.state, "preview": False, **(overrides or {})}
         if self.cut_mode:
             if not self.cuts:
                 raise MergeError("Add clips to the cut list: drag across a video's timeline "
@@ -1833,6 +1868,7 @@ class MainWindow(QMainWindow):
         self.render_button.style().unpolish(self.render_button)
         self.render_button.style().polish(self.render_button)
         self.details_button.setEnabled(not busy)
+        self.preview_button.setEnabled(not busy)
         self.mode_switch.setEnabled(not busy)
         self.tabs.setEnabled(not busy)
         self.list.setEnabled(not busy)
@@ -1844,9 +1880,26 @@ class MainWindow(QMainWindow):
 
     def _render_progress(self, fraction: float, speed: str) -> None:
         self.progress.setValue(int(fraction * 1000))
-        self.status.setText(f"Rendering… {fraction * 100:.0f}%" + (f" · {speed}" if speed else ""))
+        label = "Rendering preview" if self._render_is_preview else "Rendering"
+        self.status.setText(f"{label}… {fraction * 100:.0f}%" + (f" · {speed}" if speed else ""))
+
+    def _show_preview(self, path: Path) -> None:
+        dialog = PreviewDialog(path, Path(str(self.state["output"]) or "merged.mp4").name, self)
+        dialog.exec()
+        wants_final = dialog.choice == "final"
+        dialog.deleteLater()
+        self._discard_preview()
+        if wants_final:
+            QTimer.singleShot(0, lambda: self._start_render(preview=False))
+        else:
+            self.status.setText("Preview discarded — nothing was saved")
 
     def _render_done(self, output: str) -> None:
+        if self._render_is_preview:
+            self._log(f"Preview ready: {output}")
+            self.status.setText("Preview ready")
+            self._show_preview(Path(output))
+            return
         self._log(f"Render complete: {output}")
         self.status.setText(f"Done · {Path(output).name}")
         box = QMessageBox(self)
@@ -1865,11 +1918,13 @@ class MainWindow(QMainWindow):
     def _render_failed(self, message: str) -> None:
         self._log(f"ERROR: {message}")
         self.status.setText("Render failed")
+        self._discard_preview()
         QMessageBox.critical(self, "Render failed", message)
 
     def _render_cancelled(self) -> None:
-        self._log("Render cancelled. Any partial output file was left in place.")
+        self._log("Render cancelled. FFmpeg was stopped and no partial files were left.")
         self.status.setText("Render cancelled")
+        self._discard_preview()
 
     def _render_finished(self) -> None:
         worker, self._render = self._render, None
@@ -2056,6 +2111,7 @@ class MainWindow(QMainWindow):
             self._render.cancel()
             self._render.wait(8000)
         self.player.load(None)
+        self._discard_preview()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("body_split", self.body_splitter.sizes())
         self.settings.setValue("center_split", self.center_splitter.sizes())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from video_merger.cli import _format_merge_info
 from video_merger.gui.job import Job
 from video_merger.media import MediaError, probe_video
 from video_merger.merge import VideoMerger
-from video_merger.models import Segment
+from video_merger.models import MergeCancelled, Segment
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -61,10 +62,6 @@ class ProbeTask(QRunnable):
                 self.signals.thumbnail.emit(key, image)
 
 
-class RenderCancelled(Exception):
-    pass
-
-
 class RenderWorker(QThread):
     progress = Signal(float, str)
     log = Signal(str)
@@ -75,10 +72,11 @@ class RenderWorker(QThread):
     def __init__(self, job: Job, schedule: tuple[Segment, ...] | None, parent=None) -> None:
         super().__init__(parent)
         self.job, self.schedule = job, schedule
-        self._cancel = False
+        self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
-        self._cancel = True
+        """Ask the engine to stop; FFmpeg is terminated and temp files removed."""
+        self._cancel_event.set()
 
     def run(self) -> None:
         job = self.job
@@ -94,9 +92,6 @@ class RenderWorker(QThread):
                     handle.flush()
 
             def on_progress(current: float, total: float, message: str) -> None:
-                if self._cancel:
-                    # Raising here makes the engine kill FFmpeg and unwind.
-                    raise RenderCancelled
                 self.progress.emit(current / total if total else 0.0, message)
 
             VideoMerger(job.options).merge(
@@ -106,14 +101,12 @@ class RenderWorker(QThread):
                 log_callback=on_log,
                 schedule=self.schedule,
                 export_plan=job.export_plan,
+                cancel_event=self._cancel_event,
             )
-        except RenderCancelled:
+        except MergeCancelled:
             self.cancelled.emit()
         except Exception as exc:
-            if self._cancel:
-                self.cancelled.emit()
-            else:
-                self.failed.emit(str(exc))
+            self.failed.emit(str(exc))
         else:
             self.succeeded.emit(str(job.actual_output))
         finally:

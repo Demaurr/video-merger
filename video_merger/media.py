@@ -181,3 +181,17 @@ def probe_audio(path: Path, ffprobe: str = "ffprobe") -> None:
         raise MediaError(f"No readable streams were found in '{path}'.")
     if not any(stream.get("codec_type") == "audio" for stream in streams):
         raise MediaError(f"'{path}' does not contain an audio stream.")
+
+
+def probe_audio_duration(path: Path, ffprobe: str = "ffprobe") -> float | None:
+    """Length of an audio source in seconds, or None when it cannot be determined."""
+    command = [
+        ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path),
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        value = json.loads(result.stdout)["format"]["duration"]
+        duration = float(value)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None
