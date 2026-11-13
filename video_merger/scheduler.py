@@ -7,6 +7,7 @@ from typing import Sequence
 from video_merger.media import VideoInfo
 from video_merger.models import (
     MAX_SEGMENTS,
+    MIN_SECTION_SECONDS,
     InterleaveStrategy,
     MergeError,
     Segment,
@@ -105,7 +106,7 @@ def build_schedule(
     try:
         per_video_segment_counts = [
             [
-                math.ceil((end - start) / interval)
+                _section_count(end - start, interval)
                 for start, end in ranges
             ]
             for ranges, interval in zip(per_video_trims, per_video_intervals)
@@ -238,9 +239,12 @@ def build_schedule(
             speed = per_video_speeds[source_index]
             remaining_duration = remaining_quotas[source_index]
             segment_duration = duration / speed
-            if segment_duration >= remaining_duration:
-                duration = remaining_duration * speed
-                segment_duration = remaining_duration
+            # Float residue left over after the quota is spent must not become
+            # a section of its own, so a section that ends within the tolerance
+            # of the quota finishes it.
+            if segment_duration >= remaining_duration - MIN_SECTION_SECONDS:
+                if segment_duration > remaining_duration:
+                    duration = remaining_duration * speed
                 remaining_quotas[source_index] = 0.0
             else:
                 remaining_quotas[source_index] -= segment_duration
@@ -262,6 +266,20 @@ def build_schedule(
     if not math.isfinite(sum(segment_output_durations)):
         raise MergeError("The selected speeds produce an invalid output duration.")
     return segments
+
+
+def _section_count(span: float, interval: float) -> int:
+    """How many sections of ``interval`` seconds cover ``span`` seconds.
+
+    ``span / interval`` is rarely exact in floating point: 2.1 / 0.7 is
+    3.0000000000000004, which a bare ``ceil`` turns into a fourth section that
+    is 0 (or a few femtoseconds) long. FFmpeg reads a zero duration as "no
+    limit", so that leftover is folded into the previous section instead.
+    """
+    count = math.ceil(span / interval)
+    if count > 1 and span - (count - 1) * interval < MIN_SECTION_SECONDS:
+        count -= 1
+    return count
 
 
 def validate_schedule(

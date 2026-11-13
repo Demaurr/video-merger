@@ -225,7 +225,8 @@ class CancelAndCleanupTests(unittest.TestCase):
         real = engine._run_ffmpeg
 
         def spy(command, *args, **kwargs):
-            seen.append(Path(command[command.index("-filter_complex_script") + 1]))
+            option = "-/filter_complex" if "-/filter_complex" in command else "-filter_complex_script"
+            seen.append(Path(command[command.index(option) + 1]))
             self.assertEqual(
                 sorted(p.name for p in self.out_dir.iterdir() if p.suffix == ".txt"), [])
             return real(command, *args, **kwargs)

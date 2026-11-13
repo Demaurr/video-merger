@@ -2,21 +2,34 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Sequence
 
 from PySide6.QtCore import QMimeData, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QFont, QFontMetrics, QImage, QPainter, QPen
+from PySide6.QtGui import (
+    QColor,
+    QDrag,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QButtonGroup,
     QDoubleSpinBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QPushButton,
     QSizePolicy,
     QSlider,
+    QStyle,
+    QStyledItemDelegate,
     QToolButton,
     QToolTip,
     QVBoxLayout,
@@ -55,7 +68,14 @@ class NumberSpin(QDoubleSpinBox):
         if suffix:
             self.setSuffix(suffix)
         self.setFocusPolicy(Qt.StrongFocus)
+        # The up/down buttons are hidden by the stylesheet (see theme.py); arrow
+        # keys and the wheel, while focused, still step the value. QAbstractSpinBox
+        # NoButtons is avoided on purpose: combined with a stylesheet it collapses
+        # the text field to one pixel.
         self.setButtonSymbols(QAbstractSpinBox.UpDownArrows)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.lineEdit().setTextMargins(5, 0, 4, 0)
+        self.setFixedHeight(theme.CONTROL_HEIGHT)
 
     def wheelEvent(self, event) -> None:  # don't hijack scrolling over the panel
         if self.hasFocus():
@@ -104,7 +124,8 @@ class SliderSpin(QWidget):
         self.slider.setRange(round(low * self._scale), round(high * self._scale))
         self.slider.setSingleStep(max(1, round(step * self._scale)))
         self.spin = NumberSpin(low, high, step, decimals, suffix)
-        self.spin.setFixedWidth(84)
+        self.spin.setFixedWidth(72)
+        self.spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
@@ -135,15 +156,23 @@ class SliderSpin(QWidget):
         self.spin.setValue(value)
 
 
-class Segmented(QWidget):
-    """Joined toggle buttons; emits currentChanged(key)."""
+class Segmented(QFrame):
+    """A pill-shaped single-choice switch; emits currentChanged(key).
+
+    ``short`` optionally maps a key to a shorter label used by ``set_compact``
+    when the window is too narrow for the full text.
+    """
 
     currentChanged = Signal(str)
 
-    def __init__(self, options: Sequence[tuple[str, str]]) -> None:
+    def __init__(self, options: Sequence[tuple[str, str]],
+                 short: dict[str, str] | None = None) -> None:
         super().__init__()
+        self.setObjectName("segmented")
+        self._labels = dict(options)
+        self._short = short or {}
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
         self._group = QButtonGroup(self)
         self._buttons: dict[str, QPushButton] = {}
@@ -156,9 +185,10 @@ class Segmented(QWidget):
             self._buttons[key] = button
             layout.addWidget(button)
             button.clicked.connect(lambda _c=False, k=key: self.currentChanged.emit(k))
-        buttons = list(self._buttons.values())
-        buttons[0].setStyleSheet("border-top-left-radius:6px;border-bottom-left-radius:6px;")
-        buttons[-1].setStyleSheet("border-top-right-radius:6px;border-bottom-right-radius:6px;")
+
+    def set_compact(self, compact: bool) -> None:
+        for key, button in self._buttons.items():
+            button.setText(self._short.get(key, self._labels[key]) if compact else self._labels[key])
 
     def current(self) -> str:
         return next((k for k, b in self._buttons.items() if b.isChecked()), "")
@@ -212,6 +242,86 @@ def hint(text: str) -> QLabel:
 
 
 # ------------------------------------------------------------------ input list
+_ROLE_TAG = re.compile(r"\s{2,}[▣◧]\s*(\w+)\s*$")
+_ORDINAL = re.compile(r"^\d+\s+")
+
+
+class InputDelegate(QStyledItemDelegate):
+    """Draws a video row: thumbnail, bold name, muted details, optional role pill.
+
+    The item text keeps the plain form ``"1  name  ▣ Role\ndetails"`` so it stays
+    readable to tooltips, tests and screen readers; this only changes the paint.
+    """
+
+    HEIGHT = 52
+
+    def sizeHint(self, option, index) -> QSize:
+        return QSize(0, self.HEIGHT)
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(option.rect).adjusted(1, 1, -1, -1)
+        selected = bool(option.state & QStyle.State_Selected)
+        hovered = bool(option.state & QStyle.State_MouseOver)
+        if selected or hovered:
+            painter.setPen(QPen(QColor(theme.ACCENT), 1) if selected else Qt.NoPen)
+            painter.setBrush(QColor(theme.ACCENT_SOFT if selected else theme.RAISED))
+            painter.drawRoundedRect(rect, 8, 8)
+
+        icon = index.data(Qt.DecorationRole)
+        left = rect.left() + 8
+        if icon is not None:
+            pixmap = icon.pixmap(QSize(72, 40))
+            target = QRectF(left, rect.top() + (rect.height() - 40) / 2, 72, 40)
+            clip = QPainterPath()
+            clip.addRoundedRect(target, 5, 5)
+            painter.setClipPath(clip)
+            painter.drawPixmap(target.toRect(), pixmap)
+            painter.setClipping(False)
+            left = target.right() + 10
+
+        first, _, second = str(index.data(Qt.DisplayRole) or "").partition("\n")
+        tag = _ROLE_TAG.search(first)
+        name = _ORDINAL.sub("", _ROLE_TAG.sub("", first))
+        number = index.row() + 1
+        right = rect.right() - 8
+        if tag and icon is not None:
+            # The role (Background/Overlay) sits on the thumbnail's lower edge so the
+            # file name keeps the whole row.
+            pill_font = QFont(option.font)
+            pill_font.setPointSizeF(max(6.5, option.font.pointSizeF() - 2.5))
+            pill_font.setBold(True)
+            metrics = QFontMetrics(pill_font)
+            width = min(72.0, metrics.horizontalAdvance(tag.group(1)) + 10.0)
+            pill = QRectF(rect.left() + 8 + (72 - width) / 2, rect.bottom() - 15, width, 13)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 190))
+            painter.drawRoundedRect(pill, 6.5, 6.5)
+            painter.setFont(pill_font)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(pill, Qt.AlignCenter, tag.group(1))
+
+        title_font = QFont(option.font)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(QColor(theme.TEXT))
+        title_metrics = QFontMetrics(title_font)
+        text = f"{number}  {name}"
+        painter.drawText(QRectF(left, rect.top() + 7, max(10.0, right - left), 18),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         title_metrics.elidedText(text, Qt.ElideMiddle, int(max(10.0, right - left))))
+        detail_font = QFont(option.font)
+        detail_font.setPointSizeF(max(7.0, option.font.pointSizeF() - 1))
+        painter.setFont(detail_font)
+        painter.setPen(QColor(theme.MUTED))
+        detail_metrics = QFontMetrics(detail_font)
+        width = int(max(10.0, rect.right() - 8 - left))
+        painter.drawText(QRectF(left, rect.top() + 27, width, 16), Qt.AlignLeft | Qt.AlignVCenter,
+                         detail_metrics.elidedText(second, Qt.ElideRight, width))
+        painter.restore()
+
+
 class InputList(QListWidget):
     """Reorderable list that also accepts video files dropped from Explorer."""
 
@@ -220,7 +330,9 @@ class InputList(QListWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setIconSize(QSize(88, 50))
+        self.setItemDelegate(InputDelegate(self))
+        self.setMouseTracking(True)
+        self.setIconSize(QSize(72, 40))
         self.setSelectionMode(QListWidget.SingleSelection)
         self.setDragDropMode(QListWidget.InternalMove)
         self.setDefaultDropAction(Qt.MoveAction)

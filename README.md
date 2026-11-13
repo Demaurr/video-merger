@@ -22,8 +22,21 @@ FFmpeg filter graph, and `engine.py` validates inputs and runs FFmpeg.
 From this directory:
 
 ```powershell
-python -m pip install .
+python -m pip install .            # command line + library
+python -m pip install ".[gui]"     # also the PySide6 desktop app
+python -m pip install -e ".[dev]"  # editable install with the test tools
 ```
+
+(`uv pip install ...` works the same way.) Installing adds two commands:
+
+| Command | What it starts |
+| --- | --- |
+| `video-merger` | the command-line tool (`video-merger --help`, `video-merger --version`) |
+| `video-merger-gui` | the desktop app; needs the `gui` extra |
+
+The command line and the library use only the standard library. FFmpeg is not
+installed for you: put `ffmpeg` and `ffprobe` on `PATH`, or pass
+`--ffmpeg`/`--ffprobe` (`MergeOptions(ffmpeg=..., ffprobe=...)` in code).
 
 You can also run the project without installing it:
 
@@ -31,15 +44,63 @@ You can also run the project without installing it:
 python -m video_merger --interval 2 --output merged.mp4 first.mp4 second.mov third.mkv
 ```
 
+To build a wheel and source archive for sharing, run `python -m build` (or
+`uv build`); the files land in `dist/`.
+
+## Use as a library
+
+Everything exported from `video_merger` is the public API:
+
+```python
+from video_merger import MergeError, MergeOptions, VideoMerger, probe_video
+
+options = MergeOptions(
+    default_interval=2.0,                 # seconds per section
+    file_trims={"second.mp4": (10, 40)},  # use only 10-40 s of this input
+    resolution=(1280, 720),
+    overwrite=True,
+)
+try:
+    VideoMerger(options).merge(
+        ["first.mp4", "second.mp4"],
+        "merged.mp4",
+        progress_callback=lambda done, total, speed: print(f"{done / total:.0%}"),
+    )
+except MergeError as error:
+    print(f"Merge failed: {error}")
+
+print(probe_video("merged.mp4").duration)
+```
+
+`MergeOptions` carries every setting the command line has: `split_screen=True`
+for a grid, `pip_mode=True` for picture-in-picture, `audio_track=...` for
+background music, and so on. Other useful pieces:
+
+- `merge_videos(inputs, output, interval, ...)` is a one-call shortcut for a
+  plain interleave.
+- `build_schedule(...)` returns the list of `Segment`s without rendering, and
+  `VideoMerger.merge(..., schedule=segments)` renders exactly that list.
+- `plan_from_clips([(video, start, end), ...])` builds an ordered cut list;
+  `save_schedule_plan` / `load_schedule_plan` store one as JSON.
+- Pass a `threading.Event` as `cancel_event` to stop a merge from another
+  thread; it raises `MergeCancelled` and leaves no partial files.
+
+Paths may be `str` or `pathlib.Path`. All failures raise `MergeError`.
+
 ## Desktop app (PySide6)
 
-The modern desktop app lives in `video_merger.gui`. It needs PySide6 and
+The desktop app lives in `video_merger.gui`. It needs PySide6 and
 FFmpeg/ffprobe on `PATH`:
 
 ```powershell
 pip install -e ".[gui]"
 video-merger-gui          # or: py -m video_merger.gui
 ```
+
+The layout adapts to the window: wide windows show the video list, the stage
+and the settings side by side; narrower ones fold the video list (and, when
+very narrow, the settings) behind **Videos** / **Settings** buttons in the
+header, and the mode switch shortens to *Cuts / Split / PiP*.
 
 Add videos by dropping them anywhere in the window, then pick **Interleave**,
 **Split screen**, or **Picture in picture** at the top. The centre shows a real
@@ -49,8 +110,8 @@ canvas where the PiP overlay can be dragged. Settings are grouped into Merge,
 Clip (per video), Audio, Look, and Output tabs; rarely used options are tucked
 into collapsible *Advanced* sections. The footer reports problems live,
 **Details** shows the exact merge plan without rendering, and **Render** can be
-cancelled while running. Profiles use the same format as the Tk app, so they
-open in either. `Ctrl+Enter` renders and `Ctrl+L` toggles the log.
+cancelled while running. Profiles are saved under `config/desktop_profiles/`.
+`Ctrl+Enter` renders and `Ctrl+L` toggles the log.
 
 In interleave mode the merge timeline is editable: drag any segment sideways to
 move it, and the render uses exactly that order (it is passed to the merger as an
@@ -102,43 +163,7 @@ final render, including a hand-edited timeline.
   frame at each loop point when its AAC audio track is slightly longer than its
   video; picture and sound stay together, but the loop is not frame-exact.
 
-## Desktop tester (Tkinter, legacy)
-
-The desktop tester provides a native window for organizing inputs, adjusting
-merge settings, saving reusable profiles, and rendering without entering CLI
-commands. It uses the same Python merge API as the command line and does not
-add any Python dependencies. Tkinter must be included with your Python
-installation, and FFmpeg/ffprobe must be available on `PATH`.
-
-Run it from the project directory:
-
-```powershell
-py -m video_merger.desktop.main
-```
-
-The workspace has a Merge layout canvas with visible Interleave, Split screen,
-and Picture in picture mode selectors. Split mode previews the chosen grid;
-drag a video tile to another cell to set its row and column automatically,
-including swapping with an occupied tile. PiP mode previews the background and
-overlay; drag the overlay to set its output coordinates, or drag its lower-right
-handle to resize it while preserving its aspect ratio. Split mode also offers
-automatic or custom grid sizing, output resolution presets, and landscape,
-portrait, square, or source orientation. PiP lets you choose which input is
-main and which is the overlay; grid presets, PiP corner presets, and an opacity
-slider avoid typing common values. Split and PiP previews show extracted video
-frames when FFmpeg can decode them. The Source video tab provides frame
-stepping, timeline scrubbing, and exact timestamp entry. Mark included start
-and end points below the frame-step controls, then add one or more trim ranges
-for each input.
-Interleave mode shows a duration-scaled section timeline; drag sections to
-change their render order. It updates when the trims, intervals, speeds, or
-input order change. Reorder inputs by dragging them in the list.
-Settings live in a panel to the right; the Clip, Layout, Audio, Color, and
-Output sections include per-video and global options. Desktop profiles save
-the input order and settings under `config/desktop_profiles/`. Rendering runs
-in the background and reports progress, log output, and errors. The merger engine
-now supports cancellation (see below), but this legacy window has no Cancel
-button yet.
+## Command-line recipes
 
 Build an ordered cut list with repeatable `--clip "VIDEO=START:END[@SPEED]"`
 options. The merged video plays the clips exactly in the order given, so a
@@ -153,7 +178,8 @@ video-merger --clip "a.mp4=0:10" --clip "b.mp4=10:23" --clip "a.mp4=10:30@2" -o 
 In the PySide6 app this is the **Cut list** mode: drag across a video's
 timeline to select a section, drop it into the strip under the player, then
 drag clips to reorder them or drag their edges to trim. Cut lists can be saved
-as schedule plans.
+as schedule plans, and a desktop profile (File > Save profile) keeps the cut
+list and a hand-ordered merge timeline, so reopening it restores both.
 
 Inspect one video without merging it:
 

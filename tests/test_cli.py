@@ -304,7 +304,8 @@ class CliIntervalTests(unittest.TestCase):
         self.assertIn("Input 2 (row 1, column 1)", report)
         self.assertIn("Expected duration: 00:05.000", report)
         self.assertIn("Output resolution: 480x270", report)
-        self.assertIn("gap 8px", report)
+        # The 8px gap is scaled with the 640x360 -> 480x270 preview canvas.
+        self.assertIn("gap 6px", report)
         self.assertIn("Fit mode: crop", report)
         self.assertIn("Repeat: yes", report)
         self.assertIn("Position: explicitly selected", report)

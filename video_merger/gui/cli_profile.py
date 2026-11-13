@@ -17,7 +17,7 @@ from video_merger.cli import (
     _save_profile,
     build_parser,
 )
-from video_merger.desktop.options import COLOR_FIELDS, DEFAULT_FILE_SETTINGS, DEFAULT_STATE
+from video_merger.gui.options import COLOR_FIELDS, DEFAULT_FILE_SETTINGS, DEFAULT_STATE
 from video_merger.gui.job import CutClip
 from video_merger.models import MergeError
 from video_merger.schedule_plan import plan_from_clips
@@ -62,6 +62,10 @@ def build_cli_argv(
 
     mode = "cuts" if cut_mode else text("mode")
     paths = [Path(p) for p in inputs]
+    # An imported plan fixes the schedule; the CLI rejects schedule options
+    # (interval, speed, strategy, order, trims, weights) given next to one.
+    planned = mode == "interleave" and bool(text("import_plan"))
+    scheduled = mode == "interleave" and not planned
     if mode == "pip":
         main, overlay = text("pip_main"), text("pip_overlay")
         if main and overlay:
@@ -71,14 +75,17 @@ def build_cli_argv(
         argv.append("--split")
     if mode == "cuts":
         for clip in cuts or ():
-            argv.extend(["--clip", f"{clip.path}={clip.start:g}:{clip.end:g}@{clip.speed:g}"])
+            argv.extend([
+                "--clip",
+                f"{clip.path}={_fmt(clip.start)}:{_fmt(clip.end)}@{_fmt(clip.speed)}",
+            ])
         paths = []
 
-    if mode == "interleave":
+    if scheduled:
         num("-i", "interval", 2.0)
         if text("strategy") != "round-robin":
             opt("--strategy", text("strategy"))
-    if mode in ("interleave", "split"):
+    if scheduled or mode == "split":
         opt("--order", text("input_order"))
     if mode == "split":
         opt("--grid", text("split_grid"))
@@ -91,16 +98,26 @@ def build_cli_argv(
         opt("--pip-border", text("pip_border"))
         opt("--pip-border-width", text("pip_border_width"))
 
-    num("--speed", "speed", 1.0) if mode != "cuts" else None
+    if mode != "cuts" and not planned:
+        num("--speed", "speed", 1.0)
     for name in COLOR_FIELDS:
         num(f"--{name}", name, {"contrast": 1.0, "saturation": 1.0, "gamma": 1.0}.get(name, 0.0))
 
+    # Only videos that take part in the merge may carry per-video options: the
+    # CLI rejects one for a file that is not an input.
+    used = {
+        str(Path(p))
+        for p in ([clip.path for clip in cuts or ()] if mode == "cuts" else paths)
+    }
     for path, values in file_settings.items():
-        if mode != "cuts":
+        if str(Path(path)) not in used:
+            continue
+        if mode != "cuts" and not planned:
             opt("--file-speed", f"{path}={values['speed']}" if values.get("speed") else "")
-        if mode == "interleave":
+        if scheduled:
             opt("--file-interval", f"{path}={values['interval']}" if values.get("interval") else "")
-            opt("--weight", f"{path}={values['weight']}" if values.get("weight") else "")
+            if text("strategy") == "weighted":
+                opt("--weight", f"{path}={values['weight']}" if values.get("weight") else "")
             for part in filter(None, (v.strip() for v in str(values.get("trim", "")).split(";"))):
                 opt("--trim", f"{path}={part}")
         if mode == "split" and values.get("position"):
@@ -120,7 +137,7 @@ def build_cli_argv(
     if text("audio_track") or text("audio_from_video"):
         opt("--audio-mode", text("audio_mode"))
     num("--volume", "audio_volume", 1.0)
-    if text("audio_track"):
+    if text("audio_track") or text("audio_from_video"):
         num("--audio-volume", "background_audio_volume", 1.0)
         num("--audio-start", "audio_start", 0.0)
         num("--audio-fade-in", "audio_fade_in", 0.0)
@@ -147,7 +164,8 @@ def build_cli_argv(
         opt("--ffprobe", text("ffprobe"))
     if mode == "interleave":
         opt("--import-plan", text("import_plan"))
-    opt("--export-plan", text("export_plan"))
+    if mode in ("interleave", "cuts"):
+        opt("--export-plan", text("export_plan"))
     return [*argv, *(str(p) for p in paths)]
 
 
@@ -176,7 +194,8 @@ def save_cli_profile(
 
 
 def _fmt(value: float) -> str:
-    return f"{value:g}"
+    """Shortest text that reads back as the same number ('2', '0.5', '1234.5678')."""
+    return f"{value:.12g}"
 
 
 def load_cli_profile(name: str) -> Session:
@@ -231,7 +250,9 @@ def load_cli_profile(name: str) -> Session:
     for name in COLOR_FIELDS:
         state[name] = _fmt(getattr(a, name))
     put("audio_track", a.audio_track)
-    put("audio_from_video", a.audio_from_video)
+    if a.audio_from_video is not None:
+        # The GUI matches this against the resolved input paths.
+        state["audio_from_video"] = str(Path(a.audio_from_video).expanduser().resolve())
     put("audio_mode", a.audio_mode)
     put("audio_volume", _fmt(a.volume))
     for key, value in (("background_audio_volume", a.audio_volume), ("audio_start", a.audio_start),
@@ -271,7 +292,7 @@ def load_cli_profile(name: str) -> Session:
         entry(path)["weight"] = _fmt(value)
     for path, (start, end) in a.trim:
         item = entry(path)
-        item["trim"] = (item["trim"] + ";" if item["trim"] else "") + f"{start:g}:{end:g}"
+        item["trim"] = (item["trim"] + ";" if item["trim"] else "") + f"{_fmt(start)}:{_fmt(end)}"
     for path, row, column in a.split_positions:
         entry(path)["position"] = f"{row},{column}"
     for path, values in a.file_color:

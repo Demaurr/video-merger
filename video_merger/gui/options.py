@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -17,7 +18,10 @@ from video_merger.models import (
     MergeOptions,
 )
 
-DESKTOP_PROFILE_VERSION = 1
+# Version 2 added the optional "cut_mode", "cuts" and "schedule" entries. Version 1
+# files have none of them and load unchanged, so both versions are accepted.
+DESKTOP_PROFILE_VERSION = 2
+SUPPORTED_PROFILE_VERSIONS = (1, 2)
 DESKTOP_PROFILE_DIRECTORY = Path("config") / "desktop_profiles"
 COLOR_FIELDS = ("brightness", "contrast", "saturation", "gamma", "hue")
 
@@ -349,16 +353,39 @@ def options_from_state(
     )
 
 
+# One cut-list entry: (video, start, end, speed).
+CutEntry = tuple[Path, float, float, float]
+# One timeline section: (source_index, start, duration, speed).
+SectionEntry = tuple[int, float, float, float]
+
+
+@dataclass
+class DesktopSession:
+    """Everything a desktop profile stores."""
+
+    inputs: list[Path]
+    state: dict[str, Any]
+    file_settings: dict[str, dict[str, Any]]
+    cut_mode: bool = False
+    cuts: list[CutEntry] = field(default_factory=list)
+    # The merge timeline as the user ordered it by hand; None when it was not edited.
+    schedule: list[SectionEntry] | None = None
+
+
 def save_desktop_profile(
     name: str,
     inputs: Sequence[Path],
     state: Mapping[str, Any],
     file_settings: Mapping[str, Mapping[str, Any]],
     directory: Path = DESKTOP_PROFILE_DIRECTORY,
+    *,
+    cut_mode: bool = False,
+    cuts: Sequence[CutEntry] = (),
+    schedule: Sequence[SectionEntry] | None = None,
 ) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
         raise MergeError("Profile names may contain letters, numbers, underscores, and hyphens.")
-    document = {
+    document: dict[str, Any] = {
         "format": "video-merger-desktop-profile",
         "version": DESKTOP_PROFILE_VERSION,
         "inputs": [str(Path(path)) for path in inputs],
@@ -367,6 +394,17 @@ def save_desktop_profile(
             str(path): dict(settings) for path, settings in file_settings.items()
         },
     }
+    if cuts:
+        document["cut_mode"] = bool(cut_mode)
+        document["cuts"] = [
+            {"path": str(Path(path)), "start": start, "end": end, "speed": speed}
+            for path, start, end, speed in cuts
+        ]
+    if schedule:
+        document["schedule"] = [
+            {"source_index": index, "start": start, "duration": duration, "speed": speed}
+            for index, start, duration, speed in schedule
+        ]
     destination = directory / f"{name}.json"
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -380,6 +418,66 @@ def save_desktop_profile(
 
 
 def load_desktop_profile(path: Path) -> tuple[list[Path], dict[str, Any], dict[str, dict[str, Any]]]:
+    """Inputs, state and per-video settings of a profile (see load_desktop_session)."""
+    session = load_desktop_session(path)
+    return session.inputs, session.state, session.file_settings
+
+
+def _finite(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _read_cuts(document: Mapping[str, Any]) -> tuple[bool, list[CutEntry]]:
+    raw = document.get("cuts", [])
+    cut_mode = document.get("cut_mode", False)
+    if not isinstance(raw, list) or not isinstance(cut_mode, bool):
+        raise MergeError("Desktop profile has an invalid cut list.")
+    cuts: list[CutEntry] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            raise MergeError("Desktop profile has an invalid cut list.")
+        start, end, speed = item.get("start"), item.get("end"), item.get("speed", 1.0)
+        if (
+            not all(_finite(value) for value in (start, end, speed))
+            or start < 0
+            or end <= start
+            or speed <= 0
+        ):
+            raise MergeError("Desktop profile has a cut with invalid times or speed.")
+        cuts.append((Path(item["path"]), float(start), float(end), float(speed)))
+    return cut_mode and bool(cuts), cuts
+
+
+def _read_schedule(document: Mapping[str, Any], input_count: int) -> list[SectionEntry] | None:
+    raw = document.get("schedule")
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw:
+        raise MergeError("Desktop profile has an invalid timeline order.")
+    sections: list[SectionEntry] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise MergeError("Desktop profile has an invalid timeline order.")
+        index = item.get("source_index")
+        values = (item.get("start"), item.get("duration"), item.get("speed", 1.0))
+        if (
+            type(index) is not int
+            or not 0 <= index < input_count
+            or not all(_finite(value) for value in values)
+            or values[0] < 0
+            or values[1] <= 0
+            or values[2] <= 0
+        ):
+            raise MergeError("Desktop profile has a timeline section that is not valid.")
+        sections.append((index, *(float(value) for value in values)))
+    return sections
+
+
+def load_desktop_session(path: Path) -> DesktopSession:
     try:
         document = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -388,7 +486,7 @@ def load_desktop_profile(path: Path) -> tuple[list[Path], dict[str, Any], dict[s
         not isinstance(document, dict)
         or document.get("format") != "video-merger-desktop-profile"
         or type(document.get("version")) is not int
-        or document.get("version") != DESKTOP_PROFILE_VERSION
+        or document.get("version") not in SUPPORTED_PROFILE_VERSIONS
     ):
         raise MergeError("This is not a supported Video Merger desktop profile.")
     inputs = document.get("inputs")
@@ -431,8 +529,12 @@ def load_desktop_profile(path: Path) -> tuple[list[Path], dict[str, Any], dict[s
     restored_state = {**DEFAULT_STATE, **state}
     if "resolution_preset" not in state and restored_state["resolution"]:
         restored_state["resolution_preset"] = "Custom"
-    return (
+    cut_mode, cuts = _read_cuts(document)
+    return DesktopSession(
         [Path(item) for item in inputs],
         restored_state,
         {path: {**DEFAULT_FILE_SETTINGS, **settings} for path, settings in file_settings.items()},
+        cut_mode,
+        cuts,
+        _read_schedule(document, len(inputs)),
     )

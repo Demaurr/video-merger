@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from video_merger.desktop.options import DEFAULT_FILE_SETTINGS, DEFAULT_STATE
+from video_merger.gui.options import DEFAULT_FILE_SETTINGS, DEFAULT_STATE
 from video_merger.gui.job import prepare_job, resolution_for
 from video_merger.models import MergeError
 
@@ -159,7 +159,7 @@ class WindowTests(unittest.TestCase):
         self.assertNotEqual(window.inputs[0], first)
 
     def test_profile_round_trip(self) -> None:
-        from video_merger.desktop.options import load_desktop_profile, save_desktop_profile
+        from video_merger.gui.options import load_desktop_profile, save_desktop_profile
 
         window = self.make_window()
         window.state["interval"] = "3"
@@ -439,6 +439,143 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(done and Path(done[0]).is_file())
         window._cut_remove(0)
         self.assertEqual(len(window.cuts), 2)
+
+    def test_layout_adapts_to_the_window_width(self) -> None:
+        window = self.make_window()
+        window.resize(1300, 800)
+        window._apply_responsive()
+        self.assertEqual(window._tier, "full")
+        self.assertFalse(window.videos_toggle.isVisibleTo(window))
+        self.assertTrue(window.inputs_pane.isVisibleTo(window))
+        self.assertEqual(window.mode_switch._buttons["pip"].text(), "Picture in picture")
+
+        window.resize(800, 700)  # videos fold into a header toggle
+        window._apply_responsive()
+        self.assertEqual(window._tier, "compact")
+        self.assertTrue(window.videos_toggle.isVisibleTo(window))
+        self.assertFalse(window.inputs_pane.isVisibleTo(window))
+        self.assertTrue(window.settings_pane.isVisibleTo(window))
+        self.assertEqual(window.mode_switch._buttons["pip"].text(), "PiP")
+        window.videos_toggle.setChecked(True)
+        self.assertTrue(window.inputs_pane.isVisibleTo(window))
+
+        window.resize(560, 640)  # settings fold away as well
+        window._apply_responsive()
+        self.assertEqual(window._tier, "narrow")
+        self.assertFalse(window.settings_pane.isVisibleTo(window))
+        window.settings_toggle.setChecked(True)
+        self.assertTrue(window.settings_pane.isVisibleTo(window))
+
+        window.resize(1300, 800)  # and everything returns
+        window._apply_responsive()
+        self.assertTrue(window.inputs_pane.isVisibleTo(window))
+        self.assertTrue(window.settings_pane.isVisibleTo(window))
+        self.assertFalse(window.settings_toggle.isVisibleTo(window))
+
+    def test_input_rows_keep_the_plain_text_the_delegate_paints(self) -> None:
+        window = self.make_window()
+        window._pip_assign(window.inputs[1], "main")
+        pump(300)
+        first, _, details = window.list.item(1).text().partition("\n")
+        self.assertIn("Background", first)
+        self.assertRegex(details, r"\d+:\d+\.\d+ · 320×180")
+
+    def _chdir_temp(self) -> Path:
+        folder = Path(tempfile.mkdtemp(dir=self.dir))
+        previous = os.getcwd()
+        os.chdir(folder)
+        self.addCleanup(os.chdir, previous)
+        return folder
+
+    def _save_and_open_profile(self, source, target, name: str) -> None:
+        from unittest import mock
+
+        from PySide6.QtWidgets import QFileDialog, QInputDialog
+
+        self._chdir_temp()
+        with mock.patch.object(QInputDialog, "getText", return_value=(name, True)):
+            source._save_profile()
+        saved = Path("config", "desktop_profiles", f"{name}.json").resolve()
+        with mock.patch.object(QFileDialog, "getOpenFileName", return_value=(str(saved), "")):
+            target._open_profile()
+        pump(500)
+
+    def test_profile_keeps_the_cut_list(self) -> None:
+        window = self.make_window()
+        a, b = window.inputs
+        window.player.path = a
+        window._mode_changed("cuts")
+        window._add_cut(0.5, 1.5, None)
+        window.player.path = b
+        window._add_cut(1.0, 3.0, None)
+        window.cuts[0].speed = 2.0
+        before = [(c.path, c.start, c.end, c.speed) for c in window.cuts]
+
+        other = self.make_window()
+        self._save_and_open_profile(window, other, "cutprofile")
+        self.assertTrue(other.cut_mode)
+        self.assertEqual([(c.path, c.start, c.end, c.speed) for c in other.cuts], before)
+        from PySide6.QtWidgets import QMessageBox
+
+        job = other._checked_job()
+        self.assertIsNotNone(job, QMessageBox.warning.call_args)
+        self.assertEqual(job.mode, "cuts")
+
+    def test_profile_keeps_a_hand_ordered_timeline(self) -> None:
+        window = self.make_window()
+        window.state["interval"] = "1"
+        window._schedule_key = None
+        window._refresh()
+        original = list(window.schedule)
+        window._segment_moved(0, len(original) - 1)
+        moved = list(window.schedule)
+        self.assertNotEqual(moved, original)
+
+        other = self.make_window()
+        self._save_and_open_profile(window, other, "orderprofile")
+        self.assertEqual(list(other.schedule), moved)
+        self.assertTrue(other._manual_order)
+
+    def test_changing_resolution_rescales_the_pip_box(self) -> None:
+        window = self.make_window()
+        window._mode_changed("pip")
+        window.pip_size_slider.setValue(40)
+        window.pip_preset.setCurrentText("Bottom right")
+        pump(200)
+        self.assertEqual(window.state["pip_size"], "128x72")  # 40% of the 320x180 source
+        window.res_preset.setCurrentText("720p")
+        pump(300)
+        self.assertEqual(window.state["resolution"], "1280x720")
+        self.assertEqual(window.state["pip_size"], "512x288")
+        self.assertEqual(round(window.pip_size_slider.value()), 40)
+        options = window._checked_job().options
+        (pw, ph), (x, y) = options.pip_size, options.pip_position
+        self.assertLessEqual(x + pw, 1280)
+        self.assertLessEqual(y + ph, 720)
+        self.assertGreater(x, 1280 // 2)  # still bottom right, not left over from 320x180
+
+    def test_auto_orientation_size_follows_the_first_video(self) -> None:
+        big = self.dir / "big.mp4"
+        subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi",
+             "-i", "testsrc=size=640x360:rate=30", "-t", "2", "-pix_fmt", "yuv420p", str(big)],
+            check=True,
+        )
+        window = self.make_window()
+        window.orientation.setCurrentText("Portrait")
+        pump(200)
+        self.assertEqual(window.state["resolution"], "180x320")
+        window._add_paths([big])
+        for _ in range(60):
+            pump(100)
+            if len(window.infos) == 3:
+                break
+        window._select(big.resolve())
+        window._move_selected(-1)
+        window._move_selected(-1)
+        pump(300)
+        self.assertEqual(window.inputs[0], big.resolve())
+        self.assertEqual(window.state["resolution"], "360x640")
 
 
 if __name__ == "__main__":

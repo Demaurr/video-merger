@@ -1,22 +1,47 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "video-merger"
-version = "0.1.0"
-description = "A simple CLI for interleaving sections of multiple videos."
+dynamic = ["version"]
+description = "Interleave, split-screen, or picture-in-picture several videos with FFmpeg, from the command line, as a library, or in a desktop app."
 readme = "README.md"
 requires-python = ">=3.10"
+keywords = ["video", "ffmpeg", "merge", "interleave", "split-screen", "picture-in-picture"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Multimedia :: Video :: Conversion",
+    "Typing :: Typed",
+]
+# The command line and the library use only the standard library; FFmpeg and
+# ffprobe are external programs that must be on PATH (or passed explicitly).
+dependencies = []
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.6"]
+# psutil is used by the cancellation tests to check that FFmpeg really exits.
+dev = ["pytest>=8", "psutil>=5.9", "build>=1"]
 
 [project.scripts]
 video-merger = "video_merger.cli:main"
 
 [project.gui-scripts]
-video-merger-gui = "video_merger.gui.app:main"
+video-merger-gui = "video_merger.gui:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "video_merger.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["video_merger*"]
+
+[tool.setuptools.package-data]
+video_merger = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

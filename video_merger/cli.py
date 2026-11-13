@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from typing import Sequence, TextIO
 
+from video_merger import __version__
+from video_merger.engine import _output_layout
 from video_merger.media import MediaError, VideoInfo, probe_audio, probe_video
 from video_merger.merge import (
     AudioMode,
@@ -49,6 +51,14 @@ def _migrate_profile_v0(data: dict[str, object]) -> dict[str, object]:
 
 
 _PROFILE_MIGRATIONS = {0: _migrate_profile_v0}
+
+_BACKGROUND_AUDIO_DESTS = (
+    "audio_start",
+    "audio_volume",
+    "audio_fade_in",
+    "audio_fade_out",
+    "audio_delay",
+)
 
 
 def _upgrade_profile(
@@ -518,6 +528,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="video-merger",
         description="Interleave fixed-duration sections from multiple videos.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     parser.add_argument(
         "inputs",
@@ -1006,7 +1021,7 @@ def _load_profile(parser: argparse.ArgumentParser, name: str) -> dict[str, objec
     actions = {
         action.dest: action
         for action in parser._actions
-        if action.dest not in {"help", "profile", "save_profile", "info"}
+        if action.dest not in {"help", "version", "profile", "save_profile", "info"}
     }
     defaults: dict[str, object] = {}
     for dest, value in data.items():
@@ -1035,7 +1050,14 @@ def _apply_cli_profile_overrides(
     args: argparse.Namespace,
     argv: Sequence[str],
     profile_defaults: dict[str, object],
+    builtin_defaults: dict[str, object],
 ) -> None:
+    """Let options typed on the command line win over a loaded profile.
+
+    ``builtin_defaults`` are the parser's own defaults, captured before the
+    profile replaced them: ``parser.set_defaults`` rewrites ``action.default``,
+    so that attribute holds the profile's value by the time this runs.
+    """
     for dest, default in profile_defaults.items():
         action = next(
             (candidate for candidate in parser._actions if candidate.dest == dest),
@@ -1060,7 +1082,17 @@ def _apply_cli_profile_overrides(
         selected_dest = supplied[-1].dest
         for action in group._group_actions:
             if action.dest != selected_dest:
-                setattr(args, action.dest, action.default)
+                setattr(args, action.dest, builtin_defaults[action.dest])
+
+    # A profile's background-track settings only make sense with its audio
+    # source, so --no-audio on the command line drops the ones not typed here.
+    if args.no_audio and "--no-audio" in argv:
+        for dest in _BACKGROUND_AUDIO_DESTS:
+            action = next(
+                candidate for candidate in parser._actions if candidate.dest == dest
+            )
+            if not _option_was_supplied(argv, action):
+                setattr(args, dest, builtin_defaults[dest])
 
 
 def _serialized_profile_value(dest: str, value: object) -> object:
@@ -1363,22 +1395,9 @@ def _format_merge_info(
         speeds = [
             options.file_speeds.get(path, options.default_speed) for path in inputs
         ]
-        output_width, output_height = options.resolution or (
-            videos[0].width,
-            videos[0].height,
-        )
-        if options.preview:
-            scale = min(1.0, 480 / max(output_width, output_height))
-            output_width = max(
-                2,
-                int(output_width * scale) - int(output_width * scale) % 2,
-            )
-            output_height = max(
-                2,
-                int(output_height * scale) - int(output_height * scale) % 2,
-            )
+        output_width, output_height, layout = _output_layout(options, videos[0])
         (pip_width, pip_height), (pip_x, pip_y), border_width = (
-            options.resolved_pip_geometry(
+            layout.resolved_pip_geometry(
                 (videos[1].width, videos[1].height),
                 (output_width, output_height),
             )
@@ -1410,7 +1429,7 @@ def _format_merge_info(
                 "",
                 "Merge settings:",
                 f"Overlay geometry: {pip_width}x{pip_height} at {pip_x},{pip_y}",
-                f"Overlay margin: {options.pip_margin if options.pip_margin is not None else 'aspect-based default'}",
+                f"Overlay margin: {layout.pip_margin if layout.pip_margin is not None else 'aspect-based default'}",
                 f"Overlay opacity: {options.pip_opacity:g}",
                 f"Overlay border: {options.pip_border_color or 'none'}",
                 f"Overlay border width: {border_width}px",
@@ -1430,10 +1449,7 @@ def _format_merge_info(
         total_duration = max(
             info.duration / speed for info, speed in zip(videos, speeds)
         )
-        output_width, output_height = options.resolution or (
-            videos[0].width,
-            videos[0].height,
-        )
+        output_width, output_height, layout = _output_layout(options, videos[0])
         audio_source = options.audio_track or options.audio_from_video
         if audio_source is not None:
             if not audio_source.is_file():
@@ -1455,29 +1471,20 @@ def _format_merge_info(
         output = Path(args.output).expanduser().resolve()
         if options.preview:
             output = _preview_output_path(output)
-            scale = min(1.0, 480 / max(output_width, output_height))
-            output_width = max(
-                2,
-                int(output_width * scale) - int(output_width * scale) % 2,
-            )
-            output_height = max(
-                2,
-                int(output_height * scale) - int(output_height * scale) % 2,
-            )
-        columns, rows = options.resolved_split_grid(
+        columns, rows = layout.resolved_split_grid(
             len(inputs),
             output_width,
             output_height,
-            options.split_gap,
+            layout.split_gap,
         )
-        positions = options.resolved_split_positions(inputs, (columns, rows))
+        positions = layout.resolved_split_positions(inputs, (columns, rows))
         lines = [
             "Split-screen merge plan (no output will be created):",
             "",
             (
                 f"Layout: {columns} columns x {rows} rows; "
                 "unassigned videos fill left-to-right, then top-to-bottom; "
-                f"gap {options.split_gap}px"
+                f"gap {layout.split_gap}px"
             ),
         ]
         for index, (info, speed, position, adjustment) in enumerate(
@@ -1635,20 +1642,7 @@ def _format_merge_info(
             ]
         )
     first_video = videos[0]
-    output_width, output_height = options.resolution or (
-        first_video.width,
-        first_video.height,
-    )
-    if options.preview:
-        scale = min(1.0, 480 / max(output_width, output_height))
-        output_width = max(
-            2,
-            int(output_width * scale) - int(output_width * scale) % 2,
-        )
-        output_height = max(
-            2,
-            int(output_height * scale) - int(output_height * scale) % 2,
-        )
+    output_width, output_height, _ = _output_layout(options, first_video)
     lines.extend(
         [
             "",
@@ -1992,9 +1986,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (MergeError, OSError) as exc:
         print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 1
+    builtin_defaults = {action.dest: action.default for action in parser._actions}
     parser.set_defaults(**profile_defaults)
     args = parser.parse_args(argument_values)
-    _apply_cli_profile_overrides(parser, args, argument_values, profile_defaults)
+    _apply_cli_profile_overrides(
+        parser, args, argument_values, profile_defaults, builtin_defaults
+    )
     if "--no-pip" in argument_values and not args.pip_mode:
         args.pip_position = None
         args.pip_size = None
@@ -2002,6 +1999,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.pip_opacity = 1.0
         args.pip_border = None
         args.pip_border_width = None
+    if "--no-split" in argument_values and not args.split_screen:
+        args.split_grid = None
+        args.split_gap = 0
+        args.split_positions = []
     if args.split_screen and "fit" not in profile_defaults:
         fit_action = next(
             action for action in parser._actions if action.dest == "fit"

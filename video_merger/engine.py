@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import math
 import os
 import shutil
@@ -12,7 +13,13 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 from video_merger.filters import _filter_graph
-from video_merger.media import MediaError, probe_audio, probe_audio_duration, probe_video
+from video_merger.media import (
+    MediaError,
+    VideoInfo,
+    probe_audio,
+    probe_audio_duration,
+    probe_video,
+)
 from video_merger.models import (
     AudioMode,
     FitMode,
@@ -24,7 +31,7 @@ from video_merger.models import (
     Segment,
     TrimRange,
 )
-from video_merger.schedule_plan import save_schedule_plan
+from video_merger.schedule_plan import _publish_file, save_schedule_plan
 from video_merger.scheduler import build_schedule, validate_schedule
 
 # FFmpeg is stopped if its output time stops advancing. Once frames are flowing
@@ -225,29 +232,22 @@ class VideoMerger:
             )
         if not self.options.split_screen and not self.options.pip_mode:
             total_duration = sum(segment.output_duration for segment in segments)
-        width, height = self.options.resolution or (
-            max(2, videos[0].width - videos[0].width % 2),
-            max(2, videos[0].height - videos[0].height % 2),
-        )
-        if self.options.preview:
-            scale = min(1.0, 480 / max(width, height))
-            width = max(2, int(width * scale) - int(width * scale) % 2)
-            height = max(2, int(height * scale) - int(height * scale) % 2)
+        width, height, layout = _output_layout(self.options, videos[0])
         split_grid = None
         split_positions = None
         if self.options.split_screen:
-            split_grid = self.options.resolved_split_grid(
+            split_grid = layout.resolved_split_grid(
                 len(videos),
                 width,
                 height,
-                self.options.split_gap,
+                layout.split_gap,
             )
-            split_positions = self.options.resolved_split_positions(
+            split_positions = layout.resolved_split_positions(
                 resolved_inputs,
                 split_grid,
             )
         if self.options.pip_mode:
-            self.options.resolved_pip_geometry(
+            layout.resolved_pip_geometry(
                 (videos[1].width, videos[1].height),
                 (width, height),
             )
@@ -281,15 +281,15 @@ class VideoMerger:
                 if self.options.split_screen or self.options.pip_mode
                 else None
             ),
-            split_gap=self.options.split_gap,
+            split_gap=layout.split_gap,
             split_positions=split_positions,
             pip_mode=self.options.pip_mode,
-            pip_size=self.options.pip_size,
-            pip_position=self.options.pip_position,
-            pip_margin=self.options.pip_margin,
+            pip_size=layout.pip_size,
+            pip_position=layout.pip_position,
+            pip_margin=layout.pip_margin,
             pip_opacity=self.options.pip_opacity,
             pip_border_color=self.options.pip_border_color,
-            pip_border_width=self.options.pip_border_width,
+            pip_border_width=layout.pip_border_width,
             color_adjustments=color_adjustments,
         )
 
@@ -341,7 +341,9 @@ class VideoMerger:
                 if loops:
                     command.extend(["-stream_loop", str(loops)])
                 command.extend(["-i", str(audio_track)])
-            command.extend(["-filter_complex_script", str(filter_path), "-map", "[outv]"])
+            command.extend(
+                [*_filter_script_option(self.options.ffmpeg), str(filter_path), "-map", "[outv]"]
+            )
             if include_audio:
                 command.extend(["-map", "[outa]"])
             if self.options.split_screen or self.options.pip_mode:
@@ -396,11 +398,7 @@ class VideoMerger:
             if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
                 raise MergeError("FFmpeg completed without creating a valid output file.")
 
-            if self.options.overwrite:
-                os.replace(temporary_output, output)
-            else:
-                os.link(temporary_output, output)
-                temporary_output.unlink()
+            _publish_file(temporary_output, output, overwrite=self.options.overwrite)
         except OSError as exc:
             raise MergeError(f"Could not create output '{output}': {exc}") from exc
         finally:
@@ -408,6 +406,60 @@ class VideoMerger:
                 filter_path.unlink(missing_ok=True)
             if temporary_output is not None:
                 temporary_output.unlink(missing_ok=True)
+
+
+PREVIEW_LONG_SIDE = 480
+
+
+def _output_layout(
+    options: MergeOptions,
+    first_video: VideoInfo,
+) -> tuple[int, int, MergeOptions]:
+    """Output width and height, plus the options to lay the picture out with.
+
+    The size defaults to the first input's, rounded down to even pixels because
+    H.264 cannot encode odd dimensions. A preview is shrunk so its long side is
+    at most ``PREVIEW_LONG_SIDE``; the returned options have their pixel
+    measurements (picture-in-picture box, split gap) shrunk by the same factor.
+    """
+    width, height = options.resolution or (
+        max(2, first_video.width - first_video.width % 2),
+        max(2, first_video.height - first_video.height % 2),
+    )
+    if not options.preview:
+        return width, height, options
+    scale = min(1.0, PREVIEW_LONG_SIDE / max(width, height))
+    return (
+        max(2, int(width * scale) // 2 * 2),
+        max(2, int(height * scale) // 2 * 2),
+        options.scaled_layout(scale),
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _filter_script_option(ffmpeg: str) -> tuple[str, ...]:
+    """The FFmpeg option that reads the filter graph from a file.
+
+    The graph can be far too long for the command line (thousands of sections),
+    so it is passed as a file. FFmpeg 7 spells that ``-/filter_complex`` and
+    deprecates ``-filter_complex_script``, which older builds still need. One
+    quick run without inputs tells the two apart: an old build rejects the new
+    spelling as an unrecognized option, a new one tries to read the file.
+    """
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-/filter_complex", os.devnull, "-f", "null", "-"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ("-filter_complex_script",)
+    if "unrecognized option" in result.stderr.lower():
+        return ("-filter_complex_script",)
+    return ("-/filter_complex",)
 
 
 def _same_path(first: Path, second: Path) -> bool:

@@ -1,3 +1,3 @@
-from video_merger.gui.app import main
+from video_merger.gui import main
 
 raise SystemExit(main())

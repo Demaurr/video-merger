@@ -217,7 +217,7 @@ def _filter_graph(
 
     video_label = "joinedv"
     if total_duration is None:
-        total_duration = sum(segment.duration for segment in segments)
+        total_duration = sum(segment.output_duration for segment in segments)
     if fade_in > 0:
         filters.append(
             f"[{video_label}]fade=t=in:st=0:d="

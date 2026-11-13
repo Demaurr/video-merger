@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
@@ -10,6 +10,10 @@ from typing import Callable, Mapping, Sequence
 
 
 MAX_SEGMENTS = 10_000
+# Sections shorter than this are float rounding residue, not real footage: at
+# 30 fps they hold no frame, and FFmpeg's nanosecond timestamps would round
+# them to a zero duration, which it treats as "no limit".
+MIN_SECTION_SECONDS = 1e-6
 ProgressCallback = Callable[[float, float, str], None]
 TrimRange = tuple[float, float]
 
@@ -440,6 +444,38 @@ class MergeOptions:
             )
         ):
             raise MergeError("Background audio options require an audio source.")
+
+    def scaled_layout(self, scale: float) -> MergeOptions:
+        """These options with every pixel measurement multiplied by ``scale``.
+
+        A preview is rendered on a smaller canvas, so the picture-in-picture
+        box and the split-screen gap, which are given in full-size output
+        pixels, have to shrink with it.
+        """
+        if scale == 1:
+            return self
+
+        def even(value: int | None, minimum: int) -> int | None:
+            if value is None:
+                return None
+            return max(minimum, int(value * scale) // 2 * 2)
+
+        return replace(
+            self,
+            pip_position=(
+                None
+                if self.pip_position is None
+                else (even(self.pip_position[0], 0), even(self.pip_position[1], 0))
+            ),
+            pip_size=(
+                None
+                if self.pip_size is None
+                else (even(self.pip_size[0], 2), even(self.pip_size[1], 2))
+            ),
+            pip_margin=even(self.pip_margin, 0),
+            pip_border_width=even(self.pip_border_width, 2),
+            split_gap=even(self.split_gap, 0),
+        )
 
     def resolved_split_grid(
         self,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -94,7 +95,12 @@ class RenderWorker(QThread):
             def on_progress(current: float, total: float, message: str) -> None:
                 self.progress.emit(current / total if total else 0.0, message)
 
-            VideoMerger(job.options).merge(
+            options = job.options
+            if self.schedule is not None and options.input_order is not None:
+                # The schedule already plays the videos in that order, and the
+                # engine refuses an explicit order next to a schedule.
+                options = replace(options, input_order=None)
+            VideoMerger(options).merge(
                 job.inputs,
                 job.output,
                 progress_callback=on_progress,

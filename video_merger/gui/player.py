@@ -52,26 +52,27 @@ class PlayerPane(QWidget):
         self._stack.addWidget(self.video)
 
         self.play_button = QPushButton("▶")
-        self.play_button.setFixedWidth(42)
+        self.play_button.setObjectName("icon")
+        self.play_button.setFixedWidth(34)
         self.play_button.setToolTip("Play / pause (Space)")
         self.time_label = QLabel("0:00.00 / 0:00.00")
         self.time_label.setObjectName("muted")
         self.seek = SeekBar()
         self.seek.setToolTip("Click to jump · drag the empty track to select a section · "
                              "drag the handles to adjust · right-click to clear")
-        back = self._tool("⏮", "Back one frame (←)")
-        forward = self._tool("⏭", "Forward one frame (→)")
-        self.mark_in = self._tool("[ In", "Set the selection start at the playhead (I)")
-        self.mark_out = self._tool("Out ]", "Set the selection end at the playhead (O)")
+        back = self._tool("‹", "Back one frame (←)")
+        forward = self._tool("›", "Forward one frame (→)")
+        self.mark_in = self._tool("In", "Set the selection start at the playhead (I)")
+        self.mark_out = self._tool("Out", "Set the selection end at the playhead (O)")
         self.add_range = QPushButton("Keep range")
         self.add_range.setToolTip("Keep only the selected section in the merge")
         self.add_range.setEnabled(False)
 
         controls = QHBoxLayout()
-        controls.setSpacing(6)
+        controls.setSpacing(4)
         for widget in (self.play_button, back, forward):
             controls.addWidget(widget)
-        controls.addSpacing(8)
+        controls.addSpacing(6)
         controls.addWidget(self.time_label)
         controls.addStretch(1)
         for widget in (self.mark_in, self.mark_out, self.add_range):
@@ -79,7 +80,7 @@ class PlayerPane(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(4)
         layout.addWidget(surface, 1)
         layout.addWidget(self.seek)
         layout.addLayout(controls)
@@ -102,6 +103,7 @@ class PlayerPane(QWidget):
         button = QPushButton(text)
         button.setToolTip(tip)
         button.setObjectName("flat")
+        button.setMinimumWidth(30)
         return button
 
     # ------------------------------------------------------------------ API
@@ -197,7 +199,7 @@ class PlayerPane(QWidget):
         self.time_label.setText(f"{fmt_time(seconds)} / {fmt_time(self.duration)}")
 
     def _state(self, state) -> None:
-        self.play_button.setText("⏸" if state == QMediaPlayer.PlayingState else "▶")
+        self.play_button.setText("❚❚" if state == QMediaPlayer.PlayingState else "▶")
 
     def _error(self, _error, text: str) -> None:
         if self.path is not None:

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from video_merger.desktop.options import DEFAULT_FILE_SETTINGS, DEFAULT_STATE
+from video_merger.gui.options import DEFAULT_FILE_SETTINGS, DEFAULT_STATE
 from video_merger.gui.cli_profile import (
     build_cli_argv,
     list_cli_profiles,

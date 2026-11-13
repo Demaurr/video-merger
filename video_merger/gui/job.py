@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from video_merger.desktop.options import options_from_state
+from video_merger.gui.options import DEFAULT_STATE, options_from_state
 from video_merger.media import VideoInfo
 from video_merger.models import MergeError, MergeOptions, Segment
 from video_merger.schedule_plan import load_schedule_plan, plan_from_clips
@@ -34,6 +34,15 @@ class CutClip:
     @property
     def output_duration(self) -> float:
         return self.duration / self.speed
+
+
+BACKGROUND_AUDIO_KEYS = (
+    "background_audio_volume",
+    "audio_start",
+    "audio_fade_in",
+    "audio_fade_out",
+    "audio_delay",
+)
 RESOLUTION_LONG_SIDE = {480: 854, 720: 1280, 1080: 1920, 1440: 2560, 2160: 3840}
 PIP_PRESETS = ("Automatic", "Top left", "Top right", "Bottom left", "Bottom right", "Center")
 
@@ -136,6 +145,18 @@ def prepare_job(
                 "pip_border_width": "",
             }
         )
+    # A setting whose control is hidden or disabled in the current state must
+    # not reach the job: it would fail for a reason the user cannot see.
+    if mode != "interleave" or str(option_state.get("strategy", "")) != "weighted":
+        for values in settings.values():
+            values["weight"] = ""
+    if option_state.get("no_audio") is True:
+        option_state.update({"audio_track": "", "audio_from_video": ""})
+    if not any(
+        str(option_state.get(key, "")).strip()
+        for key in ("audio_track", "audio_from_video")
+    ):
+        option_state.update({key: DEFAULT_STATE[key] for key in BACKGROUND_AUDIO_KEYS})
     options = options_from_state(merge_inputs, option_state, settings)
 
     output_text = str(state["output"]).strip()
@@ -147,13 +168,12 @@ def prepare_job(
         text = str(state.get(key, "")).strip()
         return Path(text).expanduser() if text else None
 
-    import_plan = optional_path("import_plan")
+    # The plan field only exists in interleave mode; elsewhere it is stale.
+    import_plan = optional_path("import_plan") if mode == "interleave" else None
     export_plan = optional_path("export_plan")
     log_file = optional_path("log_file")
     if import_plan is not None and str(state.get("input_order", "")).strip():
         raise MergeError("Clear custom input order to use an imported schedule plan.")
-    if import_plan is not None and mode != "interleave":
-        raise MergeError("Schedule plans apply only to regular interleave mode.")
     return Job(options, merge_inputs, output, import_plan, export_plan, log_file)
 
 

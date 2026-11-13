@@ -42,17 +42,19 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from video_merger.desktop.options import (
+from video_merger.gui.options import (
     DEFAULT_FILE_SETTINGS,
     DEFAULT_STATE,
-    load_desktop_profile,
+    load_desktop_session,
     save_desktop_profile,
 )
 from video_merger.gui import theme
@@ -94,6 +96,7 @@ from video_merger.gui.workers import (
 )
 from video_merger.media import VideoInfo
 from video_merger.models import ENCODING_PRESETS, MergeError, Segment
+from video_merger.scheduler import validate_schedule
 from video_merger.schedule_plan import load_schedule_plan, plan_from_clips, save_schedule_plan
 
 MODE_PAGES = ("interleave", "cuts", "split", "pip")
@@ -112,8 +115,10 @@ def _form() -> QFormLayout:
     form = QFormLayout()
     form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
     form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
-    form.setHorizontalSpacing(14)
-    form.setVerticalSpacing(10)
+    # Below this width a label moves above its field instead of squeezing it.
+    form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+    form.setHorizontalSpacing(12)
+    form.setVerticalSpacing(8)
     form.setContentsMargins(0, 0, 0, 0)
     return form
 
@@ -122,8 +127,8 @@ def _panel(widget: QWidget | None = None) -> QFrame:
     frame = QFrame()
     frame.setObjectName("panel")
     layout = QVBoxLayout(frame)
-    layout.setContentsMargins(12, 10, 12, 10)
-    layout.setSpacing(8)
+    layout.setContentsMargins(8, 8, 8, 8)
+    layout.setSpacing(6)
     if widget is not None:
         layout.addWidget(widget)
     return frame
@@ -141,8 +146,8 @@ def _scroll(content: QWidget) -> QScrollArea:
 def _page() -> tuple[QWidget, QVBoxLayout]:
     page = QWidget()
     layout = QVBoxLayout(page)
-    layout.setContentsMargins(4, 12, 10, 12)
-    layout.setSpacing(12)
+    layout.setContentsMargins(4, 8, 6, 10)
+    layout.setSpacing(10)
     return page, layout
 
 
@@ -151,8 +156,10 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("Video Merger")
         self.setAcceptDrops(True)
-        self.resize(1440, 880)
-        self.setMinimumSize(1100, 680)
+        self.resize(1280, 800)
+        self.setMinimumSize(520, 460)
+        self._tier = ""  # "full", "compact" or "narrow"; see _apply_responsive
+        self._balanced = False
 
         self.state: dict[str, Any] = dict(DEFAULT_STATE)
         self.inputs: list[Path] = []
@@ -168,6 +175,10 @@ class MainWindow(QMainWindow):
         self._fit_touched = False
         self._manual_order = False
         self._schedule_key: object = None
+        # A hand-made timeline order read from a profile, adopted by the next schedule.
+        self._saved_order: tuple[Segment, ...] | None = None
+        # The output size the PiP pixel settings were last made for.
+        self._pip_dims: tuple[int, int] | None = None
         self._loading = False
         self._setters: dict[str, Callable[[Any], None]] = {}
         self._clip_setters: dict[str, Callable[[str], None]] = {}
@@ -242,38 +253,49 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         root = QWidget()
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(14, 10, 14, 10)
-        outer.setSpacing(10)
+        outer.setContentsMargins(10, 2, 10, 10)
+        outer.setSpacing(8)
         self.setCentralWidget(root)
 
-        # Header: mode switch
-        header = QHBoxLayout()
+        # Header: brand, mode switch, pane toggles (compact windows), output summary
+        header = QFrame()
+        header.setObjectName("header")
+        header_row = QHBoxLayout(header)
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(8)
         title = QLabel("Video Merger")
-        title.setStyleSheet("font-size:16px;font-weight:700;")
+        title.setObjectName("brand")
         self.mode_switch = Segmented(
             [("interleave", "Interleave"), ("cuts", "Cut list"), ("split", "Split screen"),
-             ("pip", "Picture in picture")]
+             ("pip", "Picture in picture")],
+            short={"cuts": "Cuts", "split": "Split", "pip": "PiP"},
         )
         self.mode_switch.currentChanged.connect(self._mode_changed)
-        header.addWidget(title)
-        header.addSpacing(24)
-        header.addWidget(self.mode_switch)
-        header.addStretch(1)
+        self.videos_toggle = self._pane_toggle("Videos", "Show or hide the video list")
+        self.settings_toggle = self._pane_toggle("Settings", "Show or hide the settings panel")
+        header_row.addWidget(title)
+        header_row.addSpacing(10)
+        header_row.addWidget(self.mode_switch)
+        header_row.addStretch(1)
+        header_row.addWidget(self.videos_toggle)
+        header_row.addWidget(self.settings_toggle)
         self.summary = QLabel("")
         self.summary.setObjectName("muted")
-        header.addWidget(self.summary)
-        outer.addLayout(header)
+        header_row.addWidget(self.summary)
+        outer.addWidget(header)
 
         # Body
         body = QSplitter(Qt.Horizontal)
         body.setChildrenCollapsible(False)
-        body.addWidget(self._build_inputs())
+        self.inputs_pane = self._build_inputs()
+        self.settings_pane = self._build_settings()
+        body.addWidget(self.inputs_pane)
         body.addWidget(self._build_center())
-        body.addWidget(self._build_settings())
+        body.addWidget(self.settings_pane)
         body.setStretchFactor(0, 0)
         body.setStretchFactor(1, 1)
         body.setStretchFactor(2, 0)
-        body.setSizes([270, 700, 400])
+        body.setSizes([232, 640, 340])
         self.body_splitter = body
 
         self.log_panel = QPlainTextEdit()
@@ -285,20 +307,83 @@ class MainWindow(QMainWindow):
 
         outer.addWidget(body, 1)
         outer.addWidget(self.log_panel)
-        outer.addLayout(self._build_footer())
+        outer.addWidget(self._build_footer())
+
+    def _pane_toggle(self, text: str, tip: str) -> QToolButton:
+        button = QToolButton()
+        button.setObjectName("flat")
+        button.setText(text)
+        button.setToolTip(tip)
+        button.setCheckable(True)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setVisible(False)
+        button.toggled.connect(lambda _on: self._sync_panes())
+        return button
+
+    # ---- responsive layout
+    # Wide windows show videos | stage | settings. Narrower ones fold the video
+    # list into a header toggle, and the narrowest fold the settings away too, so
+    # the stage always keeps room to work in.
+    COMPACT_WIDTH = 940
+    NARROW_WIDTH = 640
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._balanced:
+            self._balanced = True
+            if self.settings.value("center_split2") is None:
+                QTimer.singleShot(0, self._balance_center)
+
+    def _apply_responsive(self) -> None:
+        width = self.width()
+        tier = "full" if width >= self.COMPACT_WIDTH else "compact" if width >= self.NARROW_WIDTH else "narrow"
+        if tier == self._tier:
+            return
+        self._tier = tier
+        self.mode_switch.set_compact(tier != "full")
+        self.videos_toggle.setVisible(tier != "full")
+        self.settings_toggle.setVisible(tier == "narrow")
+        self._sync_panes()
+        if tier != "full":
+            QTimer.singleShot(0, self._favour_stage)
+
+    def _favour_stage(self) -> None:
+        """In tighter windows the stage keeps the room; the side panes stay slim."""
+        total = self.body_splitter.width()
+        side = 300 if self.settings_pane.isVisible() else 0
+        left = 190 if self.inputs_pane.isVisible() else 0
+        if total > side + left:
+            self.body_splitter.setSizes([left, total - side - left, side])
+
+    def _sync_panes(self) -> None:
+        self.inputs_pane.setVisible(self._tier in ("", "full") or self.videos_toggle.isChecked())
+        self.settings_pane.setVisible(self._tier != "narrow" or self.settings_toggle.isChecked())
+        if self._tier not in ("", "full"):
+            QTimer.singleShot(0, self._favour_stage)
 
     # ---- left: inputs
     def _build_inputs(self) -> QWidget:
         wrapper = QWidget()
         layout = QVBoxLayout(wrapper)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
         top = QHBoxLayout()
+        top.setSpacing(2)
         top.addWidget(heading("Videos"))
-        top.addStretch(1)
         self.count_label = QLabel("")
         self.count_label.setObjectName("muted")
+        top.addSpacing(4)
         top.addWidget(self.count_label)
+        top.addStretch(1)
+        self.up_button = self._icon_button("↑", "Move up", lambda: self._move_selected(-1))
+        self.down_button = self._icon_button("↓", "Move down", lambda: self._move_selected(1))
+        self.remove_button = self._icon_button("✕", "Remove selected video", self._remove_selected)
+        for button in (self.up_button, self.down_button, self.remove_button):
+            top.addWidget(button)
         layout.addLayout(top)
 
         self.list = InputList()
@@ -312,6 +397,8 @@ class MainWindow(QMainWindow):
         self.empty_state = QLabel("Drop videos here\nor use Add videos")
         self.empty_state.setAlignment(Qt.AlignCenter)
         self.empty_state.setObjectName("muted")
+        self.empty_state.setStyleSheet(
+            f"border:1px dashed {theme.BORDER_STRONG};border-radius:8px;color:{theme.MUTED};")
         stack = QStackedWidget()
         stack.addWidget(self.empty_state)
         stack.addWidget(self.list)
@@ -319,29 +406,22 @@ class MainWindow(QMainWindow):
         layout.addWidget(_panel(stack), 1)
 
         buttons = QHBoxLayout()
-        add = QPushButton("Add videos")
+        buttons.setSpacing(6)
+        add = QPushButton("＋  Add videos")
         add.clicked.connect(self._add_files)
         folder = QPushButton("Folder")
         folder.clicked.connect(self._add_folder)
         buttons.addWidget(add, 1)
         buttons.addWidget(folder)
         layout.addLayout(buttons)
-        tools = QHBoxLayout()
-        self.up_button = self._icon_button("↑", "Move up", lambda: self._move_selected(-1))
-        self.down_button = self._icon_button("↓", "Move down", lambda: self._move_selected(1))
-        self.remove_button = self._icon_button("Remove", "Remove selected video", self._remove_selected)
-        tools.addWidget(self.up_button)
-        tools.addWidget(self.down_button)
-        tools.addStretch(1)
-        tools.addWidget(self.remove_button)
-        layout.addLayout(tools)
-        wrapper.setMinimumWidth(240)
+        wrapper.setMinimumWidth(200)
         return wrapper
 
     @staticmethod
     def _icon_button(text: str, tip: str, slot: Callable[[], None]) -> QPushButton:
         button = QPushButton(text)
         button.setObjectName("flat")
+        button.setFixedWidth(28)
         button.setToolTip(tip)
         button.clicked.connect(slot)
         return button
@@ -361,7 +441,9 @@ class MainWindow(QMainWindow):
         sl.setContentsMargins(0, 0, 0, 0)
         row = QHBoxLayout()
         row.addWidget(heading("Merge timeline"))
-        row.addWidget(hint("· drag a segment to move it"))
+        drag_hint = hint("drag a segment to move it")
+        drag_hint.setWordWrap(False)
+        row.addWidget(drag_hint)
         row.addStretch(1)
         self.reset_order_button = QPushButton("Edited by hand · Reset order")
         self.reset_order_button.setObjectName("flat")
@@ -407,26 +489,44 @@ class MainWindow(QMainWindow):
         self.cut_strip.removeRequested.connect(self._cut_remove)
         cl.addWidget(self.cut_strip, 1)
         self.bottom_stack.addWidget(cuts_page_widget)
-        splitter.addWidget(_panel(self.bottom_stack))
+        self.bottom_panel = _panel(self.bottom_stack)
+        splitter.addWidget(self.bottom_panel)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([520, 190])
+        splitter.setSizes([560, 150])
         self.center_splitter = splitter
         return splitter
+
+    def _balance_center(self) -> None:
+        """Give the layout canvas room in split/PiP, and keep the strips slim otherwise."""
+        # The timeline and cut strips are one row of content: cap their height so the
+        # player gets the rest. The layout canvas is free to grow.
+        strips = self.mode in ("interleave", "cuts")
+        cap = 132 if self.mode == "interleave" else 160
+        self.bottom_panel.setMaximumHeight(cap if strips else 16777215)
+        total = sum(self.center_splitter.sizes()) or self.center_splitter.height()
+        if total <= 0:
+            return
+        bottom = cap if strips else min(max(180, int(total * 0.42)), total // 2)
+        self.center_splitter.setSizes([total - bottom, bottom])
 
     # ---- right: settings
     def _build_settings(self) -> QWidget:
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
-        tabs.setMinimumWidth(380)
         tabs.setUsesScrollButtons(False)
+        tabs.tabBar().setExpanding(False)
+        tabs.tabBar().setElideMode(Qt.ElideNone)
         tabs.addTab(_scroll(self._tab_merge()), "Merge")
         tabs.addTab(_scroll(self._tab_clip()), "Clip")
         tabs.addTab(_scroll(self._tab_audio()), "Audio")
         tabs.addTab(_scroll(self._tab_look()), "Look")
         tabs.addTab(_scroll(self._tab_output()), "Output")
         self.tabs = tabs
-        return tabs
+        panel = _panel(tabs)
+        panel.setMinimumWidth(290)
+        panel.layout().setContentsMargins(8, 2, 4, 6)
+        return panel
 
     # ------------------------------------------------------------- binding
     def _bind(self, key: str, signal, getter: Callable[[], Any],
@@ -631,7 +731,7 @@ class MainWindow(QMainWindow):
         pl.addLayout(form)
         padv = Collapsible("Advanced")
         pform = _form()
-        pform.addRow("Border width", self._optional_text("pip_border_width", 1, 100, 2, "px"))
+        pform.addRow("Border width", self._optional_text("pip_border_width", 2, 100, 2, "px"))
         pform.addRow("Edge margin", self._optional_text("pip_margin", 0, 400, 2, "px"))
         padv.body_layout.addLayout(pform)
         pl.addWidget(padv)
@@ -771,11 +871,11 @@ class MainWindow(QMainWindow):
                                                     ("Mix with clip audio", "mix")])
         self.audio_mode_label = QLabel("Mode")
         form.addRow(self.audio_mode_label, self.audio_mode)
-        form.addRow("Volume", self.slider("audio_volume", 0, 4, 0.05, 2, 1.0, " ×"))
+        form.addRow("Volume", self.slider("audio_volume", 0, 2, 0.05, 2, 1.0, " ×"))
         al.addLayout(form)
         self.audio_bg = Collapsible("Background track timing")
         bform = _form()
-        bform.addRow("Track volume", self.slider("background_audio_volume", 0, 4, 0.05, 2, 1.0, " ×"))
+        bform.addRow("Track volume", self.slider("background_audio_volume", 0, 2, 0.05, 2, 1.0, " ×"))
         bform.addRow("Start at", self.num("audio_start", 0, 36000, 1, 2, " s"))
         bform.addRow("Delay", self.num("audio_delay", 0, 600, 0.5, 2, " s"))
         bform.addRow("Fade in", self.num("audio_fade_in", 0, 120, 0.5, 2, " s"))
@@ -801,6 +901,7 @@ class MainWindow(QMainWindow):
         self.res_custom = QLineEdit()
         self.res_custom.setPlaceholderText("1920x1080")
         self.res_custom.textChanged.connect(self._custom_resolution)
+        self.res_custom.editingFinished.connect(self._resolution_edited)
         form.addRow("Resolution", self.res_preset)
         form.addRow("Orientation", self.orientation)
         self.res_custom_label = QLabel("Size")
@@ -859,17 +960,24 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
-    def _build_footer(self) -> QHBoxLayout:
-        row = QHBoxLayout()
-        row.setSpacing(10)
+    def _build_footer(self) -> QFrame:
+        footer = QFrame()
+        footer.setObjectName("footer")
+        row = QHBoxLayout(footer)
+        row.setContentsMargins(12, 6, 8, 6)
+        row.setSpacing(8)
         self.status = QLabel("Add at least two videos to begin.")
         self.status.setObjectName("muted")
         self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        # A long message must wrap or clip, never widen the window.
+        self.status.setMinimumWidth(0)
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
-        self.progress.setFixedWidth(220)
+        self.progress.setFixedWidth(160)
         self.progress.setVisible(False)
         self.details_button = QPushButton("Details")
+        self.details_button.setObjectName("flat")
         self.details_button.setToolTip("Show exactly what will be rendered, without rendering")
         self.details_button.clicked.connect(self._show_details)
         self.preview_button = QPushButton("Preview")
@@ -878,14 +986,14 @@ class MainWindow(QMainWindow):
         self.preview_button.clicked.connect(self._preview_clicked)
         self.render_button = QPushButton("Render")
         self.render_button.setObjectName("primary")
-        self.render_button.setMinimumWidth(130)
+        self.render_button.setMinimumWidth(110)
         self.render_button.clicked.connect(self._render_clicked)
         row.addWidget(self.status, 1)
         row.addWidget(self.progress)
         row.addWidget(self.details_button)
         row.addWidget(self.preview_button)
         row.addWidget(self.render_button)
-        return row
+        return footer
 
     # ============================================================== state
     def _apply_state(self, state: dict[str, Any]) -> None:
@@ -908,6 +1016,7 @@ class MainWindow(QMainWindow):
             ow, _oh = self._output_dims()
             self.pip_size_slider.setValue(
                 max(10, min(80, round(int(size.group(1)) * 100 / ow))) if size else 25)
+            self._pip_dims = self._known_output_dims()
         finally:
             self._loading = False
 
@@ -928,6 +1037,8 @@ class MainWindow(QMainWindow):
         if not self.cut_mode:
             self.state["mode"] = mode
         self.mode_stack.setCurrentIndex(MODE_PAGES.index(mode))
+        self._balance_center()
+        self._refresh_resolution()  # a PiP background decides an Auto size
         if not self._fit_touched:  # like the CLI, split screen fills tiles by default
             wanted = "crop" if mode == "split" else "pad"
             if self.state["fit"] != wanted:
@@ -997,6 +1108,7 @@ class MainWindow(QMainWindow):
                 self.list.setCurrentItem(item)
         self.list.blockSignals(False)
         self.list_stack.setCurrentIndex(1 if self.inputs else 0)
+        self._refresh_resolution()  # the main video may have changed
         if keep not in self.inputs:
             keep = self.inputs[0] if self.inputs else None
             if keep is not None:
@@ -1016,11 +1128,11 @@ class MainWindow(QMainWindow):
             meta = f"{fmt_time(info.duration)} · {info.width}×{info.height}"
         item.setText(f"{index + 1}  {path.name}{self._role_tag(path)}\n{meta}")
         item.setToolTip(str(path) + (f"\n{error}" if error else ""))
-        item.setSizeHint(QSize(0, 62))
+        item.setSizeHint(QSize(0, 52))
         item.setIcon(QIcon(self._thumb_icon(index, path)))
 
     def _thumb_icon(self, index: int, path: Path) -> QPixmap:
-        size = QSize(88, 50)
+        size = QSize(72, 40)
         pixmap = QPixmap(size)
         pixmap.fill(QColor("#0b0d10"))
         image = self.thumbs.get(path)
@@ -1065,6 +1177,7 @@ class MainWindow(QMainWindow):
             return
         self.infos[path] = info
         self.errors.pop(path, None)
+        self._refresh_resolution()  # an Auto size comes from the main video
         self._refresh_item(path)
         if path == self.selected:
             self._select(path, reload_player=True)
@@ -1359,7 +1472,7 @@ class MainWindow(QMainWindow):
         for widget, show in ((self.audio_file, source == "file"), (self.audio_file_label, source == "file"),
                              (self.audio_video, source == "video"), (self.audio_video_label, source == "video"),
                              (self.audio_mode, source != "clips"), (self.audio_mode_label, source != "clips"),
-                             (self.audio_bg, source == "file")):
+                             (self.audio_bg, source in ("file", "video"))):
             widget.setVisible(show)
 
     def _quiet(self, fn: Callable[[], None]) -> None:
@@ -1373,21 +1486,79 @@ class MainWindow(QMainWindow):
     def _resolution_changed(self, _index: int = 0) -> None:
         if self._loading:
             return
-        preset = self.res_preset.currentText()
-        self.state["resolution_preset"] = preset
+        self.state["resolution_preset"] = self.res_preset.currentText()
         self.state["orientation"] = self.orientation.currentText()
-        if preset == "Custom":
+        if self.state["resolution_preset"] == "Custom":
             self.state["resolution"] = self.res_custom.text().strip()
-        else:
-            main = self._main_info()
-            self.state["resolution"] = resolution_for(
-                preset, self.orientation.currentText(), (main.width, main.height) if main else None)
+        self._refresh_resolution()
+        self._schedule_refresh()
+
+    def _resolution_edited(self) -> None:
+        self._refresh_resolution()
         self._schedule_refresh()
 
     def _custom_resolution(self, text: str) -> None:
         if not self._loading and self.res_preset.currentText() == "Custom":
+            # PiP pixels follow once typing is finished (see _refresh_resolution):
+            # a half-typed "1280x7" must not shrink the overlay.
             self.state["resolution"] = text.strip()
             self._schedule_refresh()
+
+    def _refresh_resolution(self) -> None:
+        """Recompute the derived output size and keep PiP pixels in step with it.
+
+        Called whenever something the size depends on changes: the preset, the
+        orientation, a typed size, or which video is the main one.
+        """
+        if self._loading:
+            return
+        preset = str(self.state.get("resolution_preset") or "Auto")
+        if preset != "Custom":
+            main = self._main_info()
+            if preset == "Auto" and main is None:
+                return  # nothing to derive a size from yet; keep what is stored
+            self.state["resolution"] = resolution_for(
+                preset, str(self.state.get("orientation") or "Source"),
+                (main.width, main.height) if main else None)
+        new = self._known_output_dims()
+        old, self._pip_dims = self._pip_dims, new
+        if old is not None and new is not None and old != new:
+            self._rescale_pip(old, new)
+
+    def _rescale_pip(self, old: tuple[int, int], new: tuple[int, int]) -> None:
+        """Convert the PiP pixel settings from ``old`` to ``new`` output dimensions."""
+        fx, fy = new[0] / old[0], new[1] / old[1]
+        uniform = min(fx, fy)
+
+        def even(value: float, minimum: int) -> int:
+            return max(minimum, int(value) // 2 * 2)
+
+        def pair(key: str, separator: str) -> tuple[int, int] | None:
+            found = re.fullmatch(rf"\s*(\d+)\s*{separator}\s*(\d+)\s*", str(self.state[key]))
+            return (int(found.group(1)), int(found.group(2))) if found else None
+
+        updates: dict[str, str] = {}
+        size = pair("pip_size", "[xX]")
+        if size:
+            updates["pip_size"] = f"{even(size[0] * fx, 2)}x{even(size[1] * fy, 2)}"
+        position = pair("pip_position", ",")
+        if position and self.pip_preset.currentText() == "Custom":
+            updates["pip_position"] = f"{even(position[0] * fx, 0)},{even(position[1] * fy, 0)}"
+        for key, minimum in (("pip_margin", 0), ("pip_border_width", 2)):
+            text = str(self.state[key]).strip()
+            if text.isdigit():
+                updates[key] = str(even(int(text) * uniform, minimum))
+        self.state.update(updates)
+
+        def show() -> None:
+            for key, value in updates.items():
+                self._quiet_set(key, value)
+            if "pip_size" in updates:
+                self.pip_size_slider.setValue(
+                    max(10, min(80, round(int(updates["pip_size"].split("x")[0]) * 100 / new[0]))))
+
+        self._quiet(show)
+        self._apply_pip_preset()  # presets other than Custom follow the new size
 
     def _reset_colors(self) -> None:
         self._loading = True
@@ -1410,12 +1581,16 @@ class MainWindow(QMainWindow):
                 pass
         return self.infos.get(path)
 
-    def _output_dims(self) -> tuple[int, int]:
+    def _known_output_dims(self) -> tuple[int, int] | None:
+        """The output size, or None while it depends on a video not yet read."""
         match = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", str(self.state.get("resolution", "")))
         if match and int(match.group(1)) > 0 and int(match.group(2)) > 0:
             return int(match.group(1)), int(match.group(2))
         main = self._main_info()
-        return (main.width, main.height) if main else (1280, 720)
+        return (main.width, main.height) if main else None
+
+    def _output_dims(self) -> tuple[int, int]:
+        return self._known_output_dims() or (1280, 720)
 
     # ------------------------------------------------------------ PiP
     def _role_tag(self, path: Path) -> str:
@@ -1509,6 +1684,7 @@ class MainWindow(QMainWindow):
             self._quiet(lambda: self.pip_overlay.setCurrentIndex(self.pip_overlay.findData(other)))
             overlay = other
         self.state["pip_main"], self.state["pip_overlay"] = main, overlay
+        self._refresh_resolution()  # an Auto size follows the background video
         self._apply_pip_preset()
         self._schedule_refresh()
 
@@ -1694,6 +1870,10 @@ class MainWindow(QMainWindow):
                 video = self.state["audio_from_video"]
                 if video:
                     self.audio_video.setCurrentIndex(max(0, self.audio_video.findData(video)))
+                if self.audio_source.currentData() == "video":
+                    # The combo falls back to the first video when the chosen one
+                    # was removed or none was picked yet; render what it shows.
+                    self.state["audio_from_video"] = self.audio_video.currentData() or ""
             count = max(1, len(self.inputs))
             choices = [("Auto", "")]
             for columns in range(1, count + 1):
@@ -1732,6 +1912,7 @@ class MainWindow(QMainWindow):
                 self.schedule = interleave_schedule(job, self.infos)
                 self._schedule_key = key
                 self._manual_order = False
+                self._adopt_saved_order()
             except (MergeError, ValueError, OSError) as exc:
                 self.schedule = ()
                 self._manual_order = False
@@ -1740,6 +1921,21 @@ class MainWindow(QMainWindow):
                 return
         self.schedule_bar.set_schedule(self.schedule, [p.name for p in self.inputs])
         self.reset_order_button.setVisible(self._manual_order)
+
+    def _adopt_saved_order(self) -> None:
+        """Restore the hand-ordered timeline stored in a profile, if it still fits."""
+        saved, self._saved_order = self._saved_order, None
+        if saved is None:
+            return
+        if any(p not in self.infos for p in self.inputs):
+            self._saved_order = saved  # metadata still loading: try again
+            return
+        try:
+            validate_schedule([self.infos[p] for p in self.inputs], saved)
+        except MergeError:
+            return  # the videos changed since the profile was saved
+        self.schedule = tuple(saved)
+        self._manual_order = True
 
     def _refresh_layout(self, job: Job | None, problem: str, mode: str) -> None:
         preview = self.layout_preview
@@ -1994,7 +2190,15 @@ class MainWindow(QMainWindow):
         if not ok or not name.strip():
             return
         try:
-            path = save_desktop_profile(name.strip(), self.inputs, self.state, self.file_settings)
+            path = save_desktop_profile(
+                name.strip(), self.inputs, self.state, self.file_settings,
+                cut_mode=self.cut_mode,
+                cuts=[(c.path, c.start, c.end, c.speed) for c in self.cuts],
+                schedule=(
+                    [(s.source_index, s.start, s.duration, s.speed) for s in self.schedule]
+                    if self._manual_order and not self.cut_mode else None
+                ),
+            )
         except MergeError as exc:
             QMessageBox.warning(self, "Save profile", str(exc))
             return
@@ -2007,11 +2211,23 @@ class MainWindow(QMainWindow):
         if not chosen:
             return
         try:
-            inputs, state, file_settings = load_desktop_profile(Path(chosen))
+            session = load_desktop_session(Path(chosen))
+            self._fit_touched = True  # keep the profile's fit when the mode changes
         except MergeError as exc:
             QMessageBox.warning(self, "Open profile", str(exc))
             return
-        self._load_session(inputs, state, file_settings)
+        self._load_session(session.inputs, session.state, session.file_settings)
+        known = set(self.inputs)
+        cuts = [CutClip(path.expanduser().resolve(), start, end, speed)
+                for path, start, end, speed in session.cuts]
+        if cuts and all(clip.path in known for clip in cuts):
+            self.cuts, self.cut_index = cuts, 0
+            if session.cut_mode:
+                self.mode_switch.setCurrent("cuts")
+                self._mode_changed("cuts")
+            self._after_cuts_changed()
+        if session.schedule:
+            self._saved_order = tuple(Segment(*section) for section in session.schedule)
         self._log(f"Loaded profile: {chosen}")
 
     def _export_cli_profile(self) -> None:
@@ -2065,6 +2281,8 @@ class MainWindow(QMainWindow):
         self.selected = None
         self.cuts, self.cut_index, self.cut_mode = [], -1, False
         self._schedule_key = None
+        self._saved_order = None
+        self._pip_dims = None
         self._apply_state(state)
         for p in self.inputs:
             self._probe(p)
@@ -2074,6 +2292,7 @@ class MainWindow(QMainWindow):
         if self.inputs and QMessageBox.question(
                 self, "Reset", "Remove all videos and restore default settings?") != QMessageBox.Yes:
             return
+        self._fit_touched = False
         self._load_session([], dict(DEFAULT_STATE), {})
 
     # ================================================================= misc
@@ -2093,13 +2312,14 @@ class MainWindow(QMainWindow):
         geometry = self.settings.value("geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
-        for key, splitter in (("body_split", self.body_splitter), ("center_split", self.center_splitter)):
+        for key, splitter in (("body_split2", self.body_splitter), ("center_split2", self.center_splitter)):
             sizes = self.settings.value(key)
-            if sizes:
+            if sizes and len(sizes) == splitter.count():
                 try:
                     splitter.setSizes([int(s) for s in sizes])
                 except (TypeError, ValueError):
                     pass
+        self._apply_responsive()
 
     def closeEvent(self, event) -> None:
         if self._render is not None:
@@ -2113,6 +2333,6 @@ class MainWindow(QMainWindow):
         self.player.load(None)
         self._discard_preview()
         self.settings.setValue("geometry", self.saveGeometry())
-        self.settings.setValue("body_split", self.body_splitter.sizes())
-        self.settings.setValue("center_split", self.center_splitter.sizes())
+        self.settings.setValue("body_split2", self.body_splitter.sizes())
+        self.settings.setValue("center_split2", self.center_splitter.sizes())
         super().closeEvent(event)
