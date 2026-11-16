@@ -7,6 +7,7 @@ from typing import Sequence
 from video_merger.media import VideoInfo
 from video_merger.models import (
     MAX_SEGMENTS,
+    MIN_SECTION_SECONDS,
     InterleaveStrategy,
     MergeError,
     Segment,
@@ -25,9 +26,26 @@ def build_schedule(
     speeds: float | Sequence[float] = 1.0,
     strategy: InterleaveStrategy | str = InterleaveStrategy.ROUND_ROBIN,
     weights: Sequence[float] | None = None,
+    source_order: Sequence[int] | None = None,
 ) -> list[Segment]:
     if len(videos) < 2:
         raise MergeError("Provide at least two input videos.")
+    if source_order is None:
+        per_video_order = list(range(len(videos)))
+    else:
+        per_video_order = list(source_order)
+        if (
+            len(per_video_order) != len(videos)
+            or any(
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                for index in per_video_order
+            )
+            or set(per_video_order) != set(range(len(videos)))
+        ):
+            raise MergeError(
+                "Input order must list every input number exactly once."
+            )
     try:
         strategy = InterleaveStrategy(strategy)
     except (TypeError, ValueError) as exc:
@@ -88,7 +106,7 @@ def build_schedule(
     try:
         per_video_segment_counts = [
             [
-                math.ceil((end - start) / interval)
+                _section_count(end - start, interval)
                 for start, end in ranges
             ]
             for ranges, interval in zip(per_video_trims, per_video_intervals)
@@ -124,28 +142,35 @@ def build_schedule(
     if strategy is InterleaveStrategy.ROUND_ROBIN:
         round_count = max(len(sections) for sections in per_video_segments)
         for round_index in range(round_count):
-            for source_index, (sections, speed) in enumerate(
-                zip(per_video_segments, per_video_speeds)
-            ):
+            for source_index in per_video_order:
+                sections = per_video_segments[source_index]
                 if round_index < len(sections):
                     start, duration = sections[round_index]
                     segments.append(
-                        Segment(source_index, start, duration, speed=speed)
+                        Segment(
+                            source_index,
+                            start,
+                            duration,
+                            speed=per_video_speeds[source_index],
+                        )
                     )
     elif strategy is InterleaveStrategy.SEQUENTIAL:
-        for source_index, (sections, speed) in enumerate(
-            zip(per_video_segments, per_video_speeds)
-        ):
+        for source_index in per_video_order:
+            sections = per_video_segments[source_index]
             segments.extend(
-                Segment(source_index, start, duration, speed=speed)
+                Segment(
+                    source_index,
+                    start,
+                    duration,
+                    speed=per_video_speeds[source_index],
+                )
                 for start, duration in sections
             )
     elif strategy is InterleaveStrategy.RANDOM:
         cursors = [0] * len(videos)
         active_sources = [
-            source_index
-            for source_index, sections in enumerate(per_video_segments)
-            if sections
+            source_index for source_index in per_video_order
+            if per_video_segments[source_index]
         ]
         while active_sources:
             source_index = random.choice(active_sources)
@@ -178,7 +203,12 @@ def build_schedule(
             target_duration * (weight / total_weight)
             for weight in normalized_weights
         ]
-        remaining_quotas[-1] = target_duration - math.fsum(remaining_quotas[:-1])
+        quota_source_order = per_video_order
+        remaining_quotas[quota_source_order[-1]] = target_duration - math.fsum(
+            quota
+            for source_index, quota in enumerate(remaining_quotas)
+            if source_index != quota_source_order[-1]
+        )
         if any(
             not math.isfinite(quota) or quota <= 0
             for quota in remaining_quotas
@@ -194,9 +224,8 @@ def build_schedule(
                     f"(maximum {MAX_SEGMENTS}); increase the interval."
                 )
             active_sources = [
-                source_index
-                for source_index, quota in enumerate(remaining_quotas)
-                if quota > 0
+                source_index for source_index in per_video_order
+                if remaining_quotas[source_index] > 0
             ]
             source_index = random.choices(
                 active_sources,
@@ -210,9 +239,12 @@ def build_schedule(
             speed = per_video_speeds[source_index]
             remaining_duration = remaining_quotas[source_index]
             segment_duration = duration / speed
-            if segment_duration >= remaining_duration:
-                duration = remaining_duration * speed
-                segment_duration = remaining_duration
+            # Float residue left over after the quota is spent must not become
+            # a section of its own, so a section that ends within the tolerance
+            # of the quota finishes it.
+            if segment_duration >= remaining_duration - MIN_SECTION_SECONDS:
+                if segment_duration > remaining_duration:
+                    duration = remaining_duration * speed
                 remaining_quotas[source_index] = 0.0
             else:
                 remaining_quotas[source_index] -= segment_duration
@@ -234,6 +266,20 @@ def build_schedule(
     if not math.isfinite(sum(segment_output_durations)):
         raise MergeError("The selected speeds produce an invalid output duration.")
     return segments
+
+
+def _section_count(span: float, interval: float) -> int:
+    """How many sections of ``interval`` seconds cover ``span`` seconds.
+
+    ``span / interval`` is rarely exact in floating point: 2.1 / 0.7 is
+    3.0000000000000004, which a bare ``ceil`` turns into a fourth section that
+    is 0 (or a few femtoseconds) long. FFmpeg reads a zero duration as "no
+    limit", so that leftover is folded into the previous section instead.
+    """
+    count = math.ceil(span / interval)
+    if count > 1 and span - (count - 1) * interval < MIN_SECTION_SECONDS:
+        count -= 1
+    return count
 
 
 def validate_schedule(

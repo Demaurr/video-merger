@@ -1,19 +1,75 @@
-"""Interleave sections from multiple video files."""
+"""Interleave, split-screen, or picture-in-picture several videos with FFmpeg.
 
-from video_merger.merge import (
+Typical library use::
+
+    from video_merger import MergeOptions, VideoMerger
+
+    VideoMerger(MergeOptions(default_interval=2.0, overwrite=True)).merge(
+        ["first.mp4", "second.mp4"], "merged.mp4"
+    )
+
+Everything listed in ``__all__`` is the supported public API. FFmpeg and
+ffprobe must be installed separately; point ``MergeOptions.ffmpeg`` and
+``MergeOptions.ffprobe`` at them if they are not on ``PATH``.
+"""
+
+__version__ = "0.3.1"
+
+from video_merger.engine import VideoMerger, merge_videos
+from video_merger.media import (
+    MediaError,
+    VideoInfo,
+    probe_audio,
+    probe_audio_duration,
+    probe_video,
+)
+from video_merger.models import (
+    ENCODING_PRESETS,
+    MAX_SEGMENTS,
     AudioMode,
+    ColorAdjustment,
     FitMode,
+    InterleaveStrategy,
+    MergeCancelled,
     MergeError,
     MergeOptions,
-    VideoMerger,
-    merge_videos,
+    ProgressCallback,
+    Segment,
+    TrimRange,
 )
+from video_merger.schedule_plan import (
+    SchedulePlan,
+    load_schedule_plan,
+    plan_from_clips,
+    save_schedule_plan,
+)
+from video_merger.scheduler import build_schedule, validate_schedule
 
 __all__ = [
+    "ENCODING_PRESETS",
+    "MAX_SEGMENTS",
     "AudioMode",
+    "ColorAdjustment",
     "FitMode",
+    "InterleaveStrategy",
+    "MediaError",
+    "MergeCancelled",
     "MergeError",
     "MergeOptions",
+    "ProgressCallback",
+    "SchedulePlan",
+    "Segment",
+    "TrimRange",
+    "VideoInfo",
     "VideoMerger",
+    "__version__",
+    "build_schedule",
+    "load_schedule_plan",
     "merge_videos",
+    "plan_from_clips",
+    "probe_audio",
+    "probe_audio_duration",
+    "probe_video",
+    "save_schedule_plan",
+    "validate_schedule",
 ]

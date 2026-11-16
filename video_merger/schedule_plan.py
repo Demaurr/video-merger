@@ -84,11 +84,7 @@ def save_schedule_plan(
             plan_file.flush()
             os.fsync(plan_file.fileno())
             temporary_path = Path(plan_file.name)
-        if overwrite:
-            os.replace(temporary_path, destination)
-        else:
-            os.link(temporary_path, destination)
-            temporary_path.unlink()
+        _publish_file(temporary_path, destination, overwrite=overwrite)
     except (OSError, ValueError, TypeError) as exc:
         raise MergeError(
             f"Could not export schedule plan '{destination}': {exc}"
@@ -162,6 +158,64 @@ def load_schedule_plan(path: Path) -> SchedulePlan:
             ) from exc
 
     return SchedulePlan(inputs, tuple(segments))
+
+
+def plan_from_clips(
+    clips: Sequence[tuple[Path, float, float] | tuple[Path, float, float, float]],
+) -> SchedulePlan:
+    """Build a cut list: the given sections, in order, as one schedule.
+
+    Each clip is ``(video, start, end)`` or ``(video, start, end, speed)``.
+    The plan's inputs are the distinct videos in order of first use, so the
+    result can be passed straight to ``VideoMerger.merge(..., schedule=...)``.
+    """
+    if not clips:
+        raise MergeError("Provide at least one clip.")
+    if len(clips) > MAX_SEGMENTS:
+        raise MergeError(f"A cut list can contain at most {MAX_SEGMENTS} clips.")
+    inputs: list[Path] = []
+    segments: list[Segment] = []
+    for number, clip in enumerate(clips, start=1):
+        path, start, end = clip[0], clip[1], clip[2]
+        speed = clip[3] if len(clip) > 3 else 1.0
+        if not all(_is_finite_number(value) for value in (start, end, speed)):
+            raise MergeError(f"Clip {number} must use finite numbers.")
+        if start < 0 or end <= start:
+            raise MergeError(
+                f"Clip {number} must have start >= 0 and end after start."
+            )
+        resolved = Path(path).expanduser().resolve()
+        if resolved not in inputs:
+            inputs.append(resolved)
+        segments.append(
+            Segment(inputs.index(resolved), float(start), float(end - start), float(speed))
+        )
+    if len(inputs) < 2:
+        raise MergeError("A cut list needs clips from at least two different videos.")
+    return SchedulePlan(tuple(inputs), tuple(segments))
+
+
+def _publish_file(temporary: Path, destination: Path, *, overwrite: bool) -> None:
+    """Move a finished temporary file into place.
+
+    Without ``overwrite`` a hard link is used so an existing destination is
+    never replaced, even if it appeared while the file was being written.
+    FAT/exFAT drives and some network shares cannot hard-link; there the file
+    is moved after checking that the destination is still free.
+    """
+    if overwrite:
+        os.replace(temporary, destination)
+        return
+    try:
+        os.link(temporary, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        if os.path.lexists(destination):
+            raise FileExistsError(f"'{destination}' already exists") from None
+        os.rename(temporary, destination)
+    else:
+        temporary.unlink()
 
 
 def _same_path(first: Path, second: Path) -> bool:

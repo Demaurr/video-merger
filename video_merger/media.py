@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Any
 
 
+# Keeps ffmpeg/ffprobe from flashing a console window on Windows (0 elsewhere).
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 class MediaError(Exception):
     """Raised when an input file cannot be used as a video."""
 
@@ -66,7 +70,9 @@ def probe_video(path: Path, ffprobe: str = "ffprobe") -> VideoInfo:
         str(path),
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, creationflags=NO_WINDOW
+        )
     except OSError as exc:
         raise MediaError(f"Could not run ffprobe: {exc}") from exc
 
@@ -161,7 +167,9 @@ def probe_audio(path: Path, ffprobe: str = "ffprobe") -> None:
         str(path),
     ]
     try:
-        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, creationflags=NO_WINDOW
+        )
     except OSError as exc:
         raise MediaError(f"Could not run ffprobe: {exc}") from exc
 
@@ -181,3 +189,19 @@ def probe_audio(path: Path, ffprobe: str = "ffprobe") -> None:
         raise MediaError(f"No readable streams were found in '{path}'.")
     if not any(stream.get("codec_type") == "audio" for stream in streams):
         raise MediaError(f"'{path}' does not contain an audio stream.")
+
+
+def probe_audio_duration(path: Path, ffprobe: str = "ffprobe") -> float | None:
+    """Length of an audio source in seconds, or None when it cannot be determined."""
+    command = [
+        ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path),
+    ]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, creationflags=NO_WINDOW
+        )
+        value = json.loads(result.stdout)["format"]["duration"]
+        duration = float(value)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None
