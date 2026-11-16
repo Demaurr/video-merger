@@ -14,6 +14,7 @@ from typing import Callable, Mapping, Sequence
 
 from video_merger.filters import _filter_graph
 from video_merger.media import (
+    NO_WINDOW,
     MediaError,
     VideoInfo,
     probe_audio,
@@ -454,6 +455,7 @@ def _filter_script_option(ffmpeg: str) -> tuple[str, ...]:
             text=True,
             errors="replace",
             timeout=30,
+            creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         return ("-filter_complex_script",)
@@ -519,6 +521,7 @@ def _run_ffmpeg(
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            creationflags=NO_WINDOW,
         )
     except OSError as exc:
         raise MergeError(f"Could not start FFmpeg: {exc}") from exc
