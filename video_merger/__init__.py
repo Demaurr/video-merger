@@ -15,6 +15,14 @@ ffprobe must be installed separately; point ``MergeOptions.ffmpeg`` and
 
 __version__ = "0.3.1"
 
+from video_merger.batch import (
+    BatchJob,
+    BatchQueue,
+    JobEvent,
+    JobState,
+    run_batch,
+)
+from video_merger.encoding import detect_hardware_encoders, resolve_encoder
 from video_merger.engine import VideoMerger, merge_videos
 from video_merger.process import run_ffmpeg, run_ffprobe
 from video_merger.media import (
@@ -57,19 +65,26 @@ from video_merger.scheduler import build_schedule, validate_schedule
 from video_merger.tools import extract_frame, gif_to_mp4, save_frame, trim_section
 
 __all__ = [
+    "BatchJob",
+    "BatchQueue",
     "Ducking",
     "HwAccel",
+    "JobEvent",
+    "JobState",
     "TextStyle",
     "TitleCard",
     "Transition",
     "TransitionKind",
     "VideoCodec",
     "Watermark",
+    "detect_hardware_encoders",
     "extract_frame",
     "gif_to_mp4",
     "save_frame",
     "trim_section",
     "measure_loudness",
+    "resolve_encoder",
+    "run_batch",
     "run_ffmpeg",
     "run_ffprobe",
     "ENCODING_PRESETS",
