@@ -13,7 +13,7 @@ ffprobe must be installed separately; point ``MergeOptions.ffmpeg`` and
 ``MergeOptions.ffprobe`` at them if they are not on ``PATH``.
 """
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 from video_merger.batch import (
     BatchJob,

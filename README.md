@@ -15,7 +15,11 @@ The project is one Python package in one Git repository, not a monorepo.
 Implementation is separated by responsibility: `models.py` holds options and
 types, `scheduler.py` builds interleaving schedules, `filters.py` creates the
 FFmpeg filter graph, and `engine.py` validates inputs and runs FFmpeg.
-`merge.py` keeps the existing import surface available.
+`encoding.py` picks the codec and hardware encoder, `batch.py` is the job
+queue, `process.py` is the single place FFmpeg is started, `tools.py` holds
+trim/frame/GIF helpers and `events.py` writes the JSON progress stream.
+`merge.py` keeps the existing import surface available. There are no Python
+dependencies: everything is the standard library plus FFmpeg.
 
 ## Install
 
@@ -87,6 +91,117 @@ background music, and so on. Other useful pieces:
 
 Paths may be `str` or `pathlib.Path`. All failures raise `MergeError`.
 
+## Codecs, size, effects and sound
+
+All of these are options on `MergeOptions` and flags on the command line (the
+desktop app has a control for each). Anything left at its default changes
+nothing.
+
+```powershell
+# H.265 that fits in a chat message, using the graphics card when there is one
+video-merger a.mp4 b.mp4 -o chat.mp4 --codec h265 --hw auto --target-size 25MB
+
+# Crossfades, a title, file-name captions, a logo and even loudness
+video-merger a.mp4 b.mp4 c.mp4 -o show.mp4 --transition crossfade --title "Summer 2026" `
+    --captions --watermark logo.png --watermark-position top-right --normalize
+
+# Music that gets quieter while the clips are loud
+video-merger a.mp4 b.mp4 --audio-from music.mp3 --duck -o out.mp4
+```
+
+| Feature | Library | Command line |
+| --- | --- | --- |
+| Codec / hardware | `codec="h265"`, `hw_accel="auto"` | `--codec`, `--hw` |
+| Quality / size | `crf=`, `target_size_mb=`, `two_pass=`, `threads=` | `--crf`, `--target-size`, `--two-pass`, `--threads` |
+| Transitions | `transition=Transition("wipe-left", 0.6)` | `--transition`, `--transition-duration` |
+| Title / captions | `title=TitleCard(...)`, `captions=True`, `file_captions={...}` | `--title`, `--captions`, `--caption VIDEO=TEXT` |
+| Logo | `watermark=Watermark("logo.png", "top-right", 0.15, 0.8)` | `--watermark ...` |
+| Loudness | `loudness_target=-16` | `--normalize [LUFS]` |
+| Ducking | `ducking=Ducking()` (needs an audio source; implies mix) | `--duck` |
+| Click-free cuts | `audio_crossfade=0.03` | `--audio-crossfade` |
+
+Notes:
+
+- Hardware encoders are detected by encoding one test frame, so a build that
+  *lists* NVENC on a machine without an NVIDIA card is not fooled. If no
+  hardware encoder works, or one fails during the render, the CPU is used and a
+  message is logged. `video_merger.detect_hardware_encoders()` reports what
+  works.
+- A size target is aimed at 96% of the request so the file lands under it.
+  Content that cannot be compressed that far (random noise, for example) will
+  come out larger; the encoder cannot do better than its quality floor.
+- Transitions shorten the video by the overlap and are limited to 300 sections
+  (use a longer interval for long timelines). Interleave and cut-list modes only.
+- `--normalize` measures each clip once (in parallel) and applies a fixed gain,
+  so a section is never "pumped" by a moving target.
+- Text needs a font; the system's Arial or DejaVu is used when `--font` is not
+  given.
+
+### Batch queue
+
+```python
+from video_merger import BatchQueue, MergeOptions
+
+with BatchQueue(max_workers=2, max_attempts=2) as queue:
+    queue.add(["a.mp4", "b.mp4"], "ab.mp4", MergeOptions(overwrite=True))
+    queue.add(["c.mp4", "d.mp4"], "cd.mp4", MergeOptions(overwrite=True))
+    queue.wait()
+print(queue.summary())   # {'pending': 0, 'running': 0, 'done': 2, ...}
+```
+
+`add`, `move`, `remove`, `cancel`, `retry`, `retry_failed`, `pause`, `resume`
+and `subscribe(listener)` are all thread-safe. Parallel jobs split the CPU
+between them unless a job sets `threads`. On the command line:
+
+```powershell
+video-merger --batch jobs.txt --batch-workers 2 --batch-retries 1 --overwrite
+```
+
+`jobs.txt` holds one command line per job (`#` starts a comment); options on
+the outer command apply to every job. A `.json` manifest works too:
+
+```json
+{"workers": 2, "retries": 1, "defaults": ["--overwrite", "--preset", "veryfast"],
+ "jobs": [["a.mp4", "b.mp4", "-o", "ab.mp4"],
+          {"args": ["c.mp4", "d.mp4", "-o", "cd.mp4", "--transition", "crossfade"]}]}
+```
+
+All jobs are checked before the first one starts; one bad line prevents the
+batch and is reported by number. The exit code is 0 when everything worked, 1
+when a job failed. `--batch-report out.json` records each job's result.
+
+### Progress for scripts and other programs
+
+`--progress-json` writes one JSON object per line to standard output (all
+human-readable messages go to standard error):
+
+```
+{"schema":1,"event":"start","inputs":["a.mp4","b.mp4"],"output":"merged.mp4"}
+{"schema":1,"event":"progress","percent":42.0,"seconds":5.04,"total_seconds":12.0,"speed":2.1,"eta_seconds":3.4}
+{"schema":1,"event":"done","seconds":6.1,"output":"merged.mp4"}
+```
+
+Events are `start`, `progress`, `log`, `retry`, `done`, `error`, `cancelled`,
+plus `batch_start` / `batch_done`; in a batch each carries `job` and `id`. The
+same writer is available as `video_merger.events.JsonEvents`.
+
+### Trimming, frames and GIFs without running FFmpeg yourself
+
+```python
+from video_merger import trim_section, extract_frame, save_frame, gif_to_mp4
+
+trim_section("long.mp4", "part.mp4", 12.5, 20)                   # frame exact
+trim_section("long.mp4", "part.mp4", 12.5, 20, accurate=False)   # instant, keyframe-snapped
+png_bytes = extract_frame("long.mp4", 3.0, max_width=480)
+save_frame("long.mp4", "thumb.png", 3.0)
+gif_to_mp4("funny.gif", "funny.mp4")
+```
+
+They raise `MediaError` on failure and never leave partial files. Every FFmpeg
+and ffprobe process in the library is started by `video_merger.process`
+(`run_ffmpeg`, `run_ffprobe`), which hides the console window on Windows; use
+those helpers if your application needs to run FFmpeg too.
+
 ## Desktop app (PySide6)
 
 The desktop app lives in `video_merger.gui`. It needs PySide6 and
@@ -111,6 +226,16 @@ Clip (per video), Audio, Look, and Output tabs; rarely used options are tucked
 into collapsible *Advanced* sections. The footer reports problems live,
 **Details** shows the exact merge plan without rendering, and **Render** can be
 cancelled while running. Profiles are saved under `config/desktop_profiles/`.
+
+The **Effects** tab adds transitions, a title, captions (per-video text goes in
+the Clip tab) and a logo. **Output** offers a video format, a graphics-card
+option with a *Check what my computer supports* button, and a file-size choice
+(*Balanced*, *Best quality*, *Smaller file*, or *No bigger than...* with email,
+chat and share presets); bit rate, CRF, two-pass and threads sit under
+*Fine-tune*. The **Audio** tab gains loudness evening, click-free cuts and
+music lowering. **Add to queue** (`Ctrl+Shift+Enter`) lines a render up for
+the **Queue** window (`Ctrl+Shift+Q`), where jobs can be reordered, stopped,
+retried and run several at a time.
 `Ctrl+Enter` renders and `Ctrl+L` toggles the log.
 
 In interleave mode the merge timeline is editable: drag any segment sideways to
@@ -617,4 +742,12 @@ Use `--ffmpeg` or `--ffprobe` to specify executable paths when they are not on
 
 ```powershell
 python -m unittest discover -s tests -v
+# or, with the dev extra installed (pip install -e ".[dev,gui]"):
+python -m pytest -q
 ```
+
+The suite renders real videos with FFmpeg and checks the output itself:
+pixels for transitions, text and logos, measured loudness and music level for
+normalisation and ducking, file size for size targets, and the JSON stream and
+exit codes for `--batch`. Tests that need FFmpeg or PySide6 skip when it is
+missing.
