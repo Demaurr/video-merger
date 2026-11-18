@@ -9,13 +9,32 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from video_merger.encoding import DEFAULT_CRF
 from video_merger.models import (
     AudioMode,
     ColorAdjustment,
+    Ducking,
     FitMode,
+    HwAccel,
     InterleaveStrategy,
     MergeError,
     MergeOptions,
+    TextStyle,
+    TitleCard,
+    Transition,
+    VideoCodec,
+    Watermark,
+)
+
+# Friendly choices on the "Size and quality" control, as CRF offsets from each
+# codec's own default (lower CRF = better picture, bigger file).
+SIZE_GOALS = {"best": -4, "balanced": 0, "small": 6}
+# How firmly the music gives way to the clips, as a compressor ratio.
+DUCK_LEVELS = {"gentle": 3.0, "normal": 8.0, "strong": 14.0}
+SMOOTH_CUT_SECONDS = 0.03
+# Settings stored as true/false; everything else in the state is text.
+BOOLEAN_STATE_KEYS = frozenset(
+    {"no_audio", "preview", "overwrite", "captions", "text_box", "smooth_cuts", "normalize", "duck"}
 )
 
 # Version 2 added the optional "cut_mode", "cuts" and "schedule" entries. Version 1
@@ -69,6 +88,38 @@ DEFAULT_STATE: dict[str, Any] = {
     "bitrate": "",
     "metadata_title": "",
     "log_file": "",
+    # Encoding: what laypeople pick (codec, size goal) and what experts tune.
+    "codec": VideoCodec.H264.value,
+    "hw_accel": HwAccel.NONE.value,
+    "size_goal": "balanced",
+    "target_size": "",
+    "crf": "",
+    "two_pass": "auto",
+    "threads": "",
+    # Transitions, text and logo.
+    "transition": "",
+    "transition_duration": "0.5",
+    "title": "",
+    "title_duration": "3",
+    "title_position": "center",
+    "title_size": "64",
+    "captions": False,
+    "caption_position": "bottom",
+    "caption_size": "36",
+    "text_color": "white",
+    "text_box": True,
+    "font": "",
+    "watermark": "",
+    "watermark_position": "bottom-right",
+    "watermark_size": "15",
+    "watermark_opacity": "100",
+    "watermark_margin": "16",
+    # Sound polish.
+    "normalize": False,
+    "loudness_target": "-16",
+    "smooth_cuts": False,
+    "duck": False,
+    "duck_level": "normal",
     "import_plan": "",
     "export_plan": "",
     "ffmpeg": "ffmpeg",
@@ -81,6 +132,7 @@ DEFAULT_FILE_SETTINGS: dict[str, str] = {
     "weight": "",
     "trim": "",
     "position": "",
+    "caption": "",
     **{f"color_{name}": "" for name in COLOR_FIELDS},
 }
 
@@ -231,6 +283,94 @@ def _file_settings(
     return intervals, speeds, weights, trims, positions, colors
 
 
+def _encoding_options(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Codec, hardware, quality and size settings as MergeOptions keywords."""
+    try:
+        codec = VideoCodec(_text(state, "codec"))
+        accel = HwAccel(_text(state, "hw_accel"))
+    except ValueError as exc:
+        raise MergeError("Choose a listed video format and hardware option.") from exc
+    bitrate = _text(state, "bitrate") or None
+    goal = _text(state, "size_goal") or "balanced"
+    if goal not in SIZE_GOALS and goal != "target":
+        raise MergeError("Choose a listed size and quality option.")
+    crf: int | None = None
+    target: float | None = None
+    if bitrate is None:
+        if goal == "target":
+            target = _optional_number(_text(state, "target_size"), "Target size", float)
+            if target is None:
+                raise MergeError("Enter the size to fit within, in megabytes.")
+        elif _text(state, "crf"):
+            crf = _optional_number(_text(state, "crf"), "CRF", int)
+        elif goal != "balanced":
+            crf = max(0, min(63, DEFAULT_CRF[codec] + SIZE_GOALS[goal]))
+    two_pass = {"auto": None, "on": True, "off": False}.get(_text(state, "two_pass") or "auto")
+    if bitrate is None and target is None:
+        two_pass = None  # nothing to aim for, so the choice is moot
+    return {
+        "codec": codec,
+        "hw_accel": accel,
+        "crf": crf,
+        "target_size_mb": target,
+        "two_pass": two_pass,
+        "threads": _optional_number(_text(state, "threads"), "Threads", int),
+    }
+
+
+def _text_style(state: Mapping[str, Any], prefix: str, size_default: str) -> TextStyle:
+    return TextStyle(
+        font_size=int(_optional_number(_text(state, f"{prefix}_size") or size_default, "Font size", int)),
+        color=_text(state, "text_color") or "white",
+        position=_text(state, f"{prefix}_position") or "bottom",
+        font_file=Path(_text(state, "font")).expanduser() if _text(state, "font") else None,
+        box=bool(state.get("text_box", True)),
+    )
+
+
+def _look_options(
+    state: Mapping[str, Any],
+    captions: Mapping[Path, str],
+) -> dict[str, Any]:
+    """Transition, title, caption and logo settings as MergeOptions keywords."""
+    kind = _text(state, "transition")
+    title_text = _text(state, "title")
+    mark = _text(state, "watermark")
+    percent = lambda key, label: _required_number(state, key) / 100  # noqa: E731
+    return {
+        "transition": Transition(kind, _required_number(state, "transition_duration")) if kind else None,
+        "title": TitleCard(
+            title_text,
+            _required_number(state, "title_duration"),
+            _text_style(state, "title", "64"),
+        ) if title_text else None,
+        "captions": bool(state.get("captions", False)),
+        "file_captions": dict(captions),
+        "caption_style": _text_style(state, "caption", "36"),
+        "watermark": Watermark(
+            Path(mark).expanduser(),
+            _text(state, "watermark_position") or "bottom-right",
+            percent("watermark_size", "Logo size"),
+            percent("watermark_opacity", "Logo opacity"),
+            int(_required_number(state, "watermark_margin")),
+        ) if mark else None,
+    }
+
+
+def _sound_options(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Loudness, ducking and click-smoothing settings as MergeOptions keywords."""
+    level = _text(state, "duck_level") or "normal"
+    if level not in DUCK_LEVELS:
+        raise MergeError("Choose a listed music-lowering strength.")
+    return {
+        "loudness_target": (
+            _required_number(state, "loudness_target") if state.get("normalize") else None
+        ),
+        "ducking": Ducking(ratio=DUCK_LEVELS[level]) if state.get("duck") else None,
+        "audio_crossfade": SMOOTH_CUT_SECONDS if state.get("smooth_cuts") else 0.0,
+    }
+
+
 def options_from_state(
     inputs: Sequence[Path],
     state: Mapping[str, Any],
@@ -251,6 +391,12 @@ def options_from_state(
         paths,
         file_settings or {},
     )
+    known_inputs = {str(path): path for path in paths}
+    captions = {
+        known_inputs[str(Path(raw))]: str(values["caption"]).strip()
+        for raw, values in (file_settings or {}).items()
+        if str(Path(raw)) in known_inputs and str(values.get("caption", "")).strip()
+    }
     strategy = InterleaveStrategy(_text(state_values, "strategy"))
     if weights and strategy is not InterleaveStrategy.WEIGHTED:
         raise MergeError("Per-video weights require the weighted strategy.")
@@ -312,7 +458,7 @@ def options_from_state(
         audio_from_video=Path(_text(state_values, "audio_from_video")).expanduser()
         if _text(state_values, "audio_from_video")
         else None,
-        audio_mode=AudioMode(_text(state_values, "audio_mode")),
+        audio_mode=AudioMode.MIX if state_values.get("duck") else AudioMode(_text(state_values, "audio_mode")),
         audio_volume=_required_number(state_values, "audio_volume"),
         fade_in=_required_number(state_values, "fade_in"),
         fade_out=_required_number(state_values, "fade_out"),
@@ -350,6 +496,9 @@ def options_from_state(
         pip_border_width=border_width if mode == "pip" else None,
         color_adjustment=color_adjustment,
         file_color_adjustments=file_color_adjustments,
+        **_encoding_options(state_values),
+        **_look_options(state_values, captions),
+        **_sound_options(state_values),
     )
 
 
@@ -509,7 +658,7 @@ def load_desktop_session(path: Path) -> DesktopSession:
         raise MergeError(
             f"Desktop profile contains unknown settings: {', '.join(sorted(unknown_state))}."
         )
-    boolean_fields = {"no_audio", "preview", "overwrite"}
+    boolean_fields = set(BOOLEAN_STATE_KEYS)
     if any(type(state.get(key, DEFAULT_STATE[key])) is not bool for key in boolean_fields):
         raise MergeError("Desktop profile has invalid boolean settings.")
     if any(

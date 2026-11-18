@@ -65,6 +65,15 @@ class Job:
             return "pip"
         return "split" if self.options.split_screen else "interleave"
 
+    def as_batch_job(self, name: str = ""):
+        """This job as a :class:`~video_merger.batch.BatchJob` for the queue."""
+        from video_merger.batch import BatchJob
+
+        return BatchJob(
+            list(self.inputs), self.output, self.options,
+            schedule=self.schedule, export_plan=self.export_plan, name=name,
+        )
+
     @property
     def actual_output(self) -> Path:
         if self.options.preview:
@@ -157,6 +166,16 @@ def prepare_job(
         for key in ("audio_track", "audio_from_video")
     ):
         option_state.update({key: DEFAULT_STATE[key] for key in BACKGROUND_AUDIO_KEYS})
+    # Polish settings that do not apply to this layout or this audio setup are
+    # dropped here, so a hidden control can never fail a render.
+    if mode in {"split", "pip"}:
+        option_state.update({"transition": "", "smooth_cuts": False})
+    if option_state.get("no_audio") is True:
+        option_state.update({"normalize": False, "duck": False, "smooth_cuts": False})
+    if not any(str(option_state.get(key, "")).strip() for key in ("audio_track", "audio_from_video")):
+        option_state["duck"] = False
+    if str(option_state.get("transition", "")).strip():
+        option_state["smooth_cuts"] = False  # transitions already blend the sound
     options = options_from_state(merge_inputs, option_state, settings)
 
     output_text = str(state["output"]).strip()
