@@ -30,14 +30,22 @@ from video_merger.models import (
     MAX_SEGMENTS,
     AudioMode,
     ColorAdjustment,
+    Ducking,
     FitMode,
+    HwAccel,
     InterleaveStrategy,
     MergeCancelled,
     MergeError,
     MergeOptions,
     ProgressCallback,
     Segment,
+    TextStyle,
+    TitleCard,
     TrimRange,
+    Transition,
+    TransitionKind,
+    VideoCodec,
+    Watermark,
 )
 from video_merger.schedule_plan import (
     SchedulePlan,
@@ -49,6 +57,14 @@ from video_merger.scheduler import build_schedule, validate_schedule
 from video_merger.tools import extract_frame, gif_to_mp4, save_frame, trim_section
 
 __all__ = [
+    "Ducking",
+    "HwAccel",
+    "TextStyle",
+    "TitleCard",
+    "Transition",
+    "TransitionKind",
+    "VideoCodec",
+    "Watermark",
     "extract_frame",
     "gif_to_mp4",
     "save_frame",
