@@ -16,8 +16,10 @@ ffprobe must be installed separately; point ``MergeOptions.ffmpeg`` and
 __version__ = "0.3.1"
 
 from video_merger.engine import VideoMerger, merge_videos
+from video_merger.process import run_ffmpeg, run_ffprobe
 from video_merger.media import (
     MediaError,
+    measure_loudness,
     VideoInfo,
     probe_audio,
     probe_audio_duration,
@@ -44,8 +46,16 @@ from video_merger.schedule_plan import (
     save_schedule_plan,
 )
 from video_merger.scheduler import build_schedule, validate_schedule
+from video_merger.tools import extract_frame, gif_to_mp4, save_frame, trim_section
 
 __all__ = [
+    "extract_frame",
+    "gif_to_mp4",
+    "save_frame",
+    "trim_section",
+    "measure_loudness",
+    "run_ffmpeg",
+    "run_ffprobe",
     "ENCODING_PRESETS",
     "MAX_SEGMENTS",
     "AudioMode",

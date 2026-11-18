@@ -116,3 +116,90 @@ def max_sync_error(flashes: list[float], beeps: list[float]) -> float:
     if not flashes or not beeps:
         return float("inf")
     return max(min(abs(b - f) for b in beeps) for f in flashes)
+
+
+# ---- helpers for the advanced-feature tests ---------------------------------
+def make_color_clip(
+    path: Path,
+    seconds: float,
+    color: str,
+    *,
+    size: str = "160x90",
+    tone: int | None = None,
+    volume: float = 0.5,
+    silent_audio: bool = False,
+    noise: int = 0,
+) -> Path:
+    """A solid-colour clip, optionally with a continuous tone (or silent audio).
+
+    ``noise`` adds random grain so the encoder cannot compress it to nothing,
+    which bit-rate and file-size tests need.
+    """
+    video = f"color=c={color}:s={size}:r=30"
+    if noise:
+        video += f",noise=alls={noise}:allf=t+u"
+    cmd = ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", video]
+    if tone is not None:
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency={tone}:sample_rate=44100"]
+    elif silent_audio:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono"]
+    cmd += ["-t", f"{seconds}"]
+    if tone is not None:
+        cmd += ["-af", f"volume={volume}"]
+    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+    if tone is not None or silent_audio:
+        cmd += ["-c:a", "aac", "-b:a", "128k"]
+    cmd.append(str(path))
+    run(cmd)
+    return path
+
+
+def frame_rgb(path: Path, at: float) -> tuple[int, int, bytes]:
+    """Width, height and raw RGB24 bytes of the frame at ``at`` seconds."""
+    info = next(s for s in probe(path)["streams"] if s["codec_type"] == "video")
+    width, height = info["width"], info["height"]
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-ss", f"{at}", "-i", str(path), "-frames:v", "1",
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        capture_output=True, check=True,
+    )
+    return width, height, proc.stdout
+
+
+def pixel(frame: tuple[int, int, bytes], x: int, y: int) -> tuple[int, int, int]:
+    width, _height, data = frame
+    offset = (y * width + x) * 3
+    return data[offset], data[offset + 1], data[offset + 2]
+
+
+def frames_differ(a: tuple[int, int, bytes], b: tuple[int, int, bytes], tolerance: int = 24) -> int:
+    """How many pixels differ by more than ``tolerance`` in any channel."""
+    return sum(
+        1
+        for i in range(0, min(len(a[2]), len(b[2])), 3)
+        if max(abs(a[2][i + k] - b[2][i + k]) for k in range(3)) > tolerance
+    )
+
+
+def loudness_of(path: Path, start: float, duration: float) -> float:
+    """Integrated loudness (LUFS) of a slice of ``path``."""
+    from video_merger.media import measure_loudness
+
+    slice_path = path.with_name(f"{path.stem}_slice_{start}_{duration}.wav")
+    run(["ffmpeg", "-loglevel", "error", "-y", "-ss", f"{start}", "-t", f"{duration}",
+         "-i", str(path), "-vn", str(slice_path)])
+    value = measure_loudness(slice_path)
+    return -120.0 if value is None else value
+
+
+def band_level(path: Path, start: float, duration: float, freq: int) -> float:
+    """Mean level (dB) of the ``freq`` Hz band in a slice of ``path``."""
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "info", "-ss", f"{start}", "-t", f"{duration}", "-i", str(path),
+         "-vn", "-af", f"bandpass=f={freq}:width_type=h:w=40,volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True, check=True,
+    )
+    for line in proc.stderr.splitlines():
+        if "mean_volume:" in line:
+            return float(line.split("mean_volume:")[1].split()[0])
+    return -120.0
