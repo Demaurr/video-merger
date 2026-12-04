@@ -59,6 +59,59 @@ class ColorAdjustment:
     hue: float = 0.0
 
 
+class VideoCodec(str, Enum):
+    H264 = "h264"
+    H265 = "h265"
+    AV1 = "av1"
+    VP9 = "vp9"
+
+
+class HwAccel(str, Enum):
+    """Hardware encoder family. ``AUTO`` picks the first one that really works."""
+
+    NONE = "none"
+    AUTO = "auto"
+    NVENC = "nvenc"
+    QSV = "qsv"
+    AMF = "amf"
+    VIDEOTOOLBOX = "videotoolbox"
+
+
+class TransitionKind(str, Enum):
+    CROSSFADE = "crossfade"
+    DIP_TO_BLACK = "dip-to-black"
+    DIP_TO_WHITE = "dip-to-white"
+    WIPE_LEFT = "wipe-left"
+    WIPE_RIGHT = "wipe-right"
+    SLIDE_LEFT = "slide-left"
+    SLIDE_RIGHT = "slide-right"
+
+
+TEXT_POSITIONS = (
+    "top-left",
+    "top",
+    "top-right",
+    "center",
+    "bottom-left",
+    "bottom",
+    "bottom-right",
+)
+WATERMARK_POSITIONS = (
+    "top-left",
+    "top-right",
+    "bottom-left",
+    "bottom-right",
+    "center",
+)
+# A chain of cross-fades holds every section's frames in memory at once, so
+# it is capped; raise the interval to use transitions on longer timelines.
+MAX_TRANSITION_SEGMENTS = 300
+_COLOR_PATTERN = (
+    r"(?:[A-Za-z]+|#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?"
+    r"|0x[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?)(?:@(?:\d+\.?\d*|\.\d+))?"
+)
+
+
 class MergeError(Exception):
     """Raised when videos cannot be merged."""
 
@@ -80,6 +133,151 @@ class Segment:
     @property
     def output_duration(self) -> float:
         return self.duration / self.speed
+
+
+@dataclass(frozen=True, slots=True)
+class Transition:
+    """A blend played over the overlap between two consecutive sections."""
+
+    kind: TransitionKind = TransitionKind.CROSSFADE
+    duration: float = 0.5
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "kind", TransitionKind(self.kind))
+        except (TypeError, ValueError) as exc:
+            choices = ", ".join(kind.value for kind in TransitionKind)
+            raise MergeError(f"Transition must be one of: {choices}.") from exc
+        if (
+            not isinstance(self.duration, (int, float))
+            or isinstance(self.duration, bool)
+            or not math.isfinite(self.duration)
+            or not 0 < self.duration <= 10
+        ):
+            raise MergeError("Transition duration must be above 0 and at most 10 seconds.")
+
+
+@dataclass(frozen=True, slots=True)
+class TextStyle:
+    font_size: int = 36
+    color: str = "white"
+    position: str = "bottom"
+    font_file: Path | None = None
+    box: bool = True
+    box_color: str = "black@0.5"
+    margin: int = 20
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.font_size, int)
+            or isinstance(self.font_size, bool)
+            or not 8 <= self.font_size <= 400
+        ):
+            raise MergeError("Font size must be a whole number from 8 to 400.")
+        for label, value in (("Text color", self.color), ("Text box color", self.box_color)):
+            if not isinstance(value, str) or re.fullmatch(_COLOR_PATTERN, value) is None:
+                raise MergeError(
+                    f"{label} must be a color name or hex value, optionally with @opacity."
+                )
+        if self.position not in TEXT_POSITIONS:
+            raise MergeError(f"Text position must be one of: {', '.join(TEXT_POSITIONS)}.")
+        if (
+            not isinstance(self.margin, int)
+            or isinstance(self.margin, bool)
+            or not 0 <= self.margin <= 1000
+        ):
+            raise MergeError("Text margin must be a whole number of pixels.")
+        if self.font_file is not None:
+            object.__setattr__(self, "font_file", Path(self.font_file).expanduser())
+
+
+def _validate_text(text: object, label: str) -> str:
+    if (
+        not isinstance(text, str)
+        or not text.strip()
+        or any(ord(char) < 32 for char in text)
+    ):
+        raise MergeError(f"{label} must be non-empty single-line text.")
+    return text
+
+
+@dataclass(frozen=True, slots=True)
+class TitleCard:
+    """Text shown over the first seconds of the output."""
+
+    text: str
+    duration: float = 3.0
+    style: TextStyle = field(
+        default_factory=lambda: TextStyle(font_size=64, position="center")
+    )
+
+    def __post_init__(self) -> None:
+        _validate_text(self.text, "Title text")
+        _validate_fade(self.duration, "Title duration")
+        if self.duration == 0:
+            raise MergeError("Title duration must be greater than zero.")
+        if not isinstance(self.style, TextStyle):
+            raise MergeError("Title style must be a TextStyle.")
+
+
+@dataclass(frozen=True, slots=True)
+class Watermark:
+    """A logo laid over the whole output."""
+
+    path: Path
+    position: str = "bottom-right"
+    width: float = 0.15  # fraction of the output width
+    opacity: float = 1.0
+    margin: int = 16
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", Path(self.path).expanduser().resolve())
+        if self.position not in WATERMARK_POSITIONS:
+            raise MergeError(
+                f"Watermark position must be one of: {', '.join(WATERMARK_POSITIONS)}."
+            )
+        for label, value in (
+            ("Watermark width", self.width),
+            ("Watermark opacity", self.opacity),
+        ):
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+                or not 0 < value <= 1
+            ):
+                raise MergeError(f"{label} must be above 0 and at most 1.")
+        if (
+            not isinstance(self.margin, int)
+            or isinstance(self.margin, bool)
+            or not 0 <= self.margin <= 1000
+        ):
+            raise MergeError("Watermark margin must be a whole number of pixels.")
+
+
+@dataclass(frozen=True, slots=True)
+class Ducking:
+    """Lowers the soundtrack while the clips' own audio is loud."""
+
+    threshold: float = 0.03  # linear level of the clip audio that triggers ducking
+    ratio: float = 8.0
+    attack_ms: float = 20.0
+    release_ms: float = 400.0
+
+    def __post_init__(self) -> None:
+        for label, value, low, high in (
+            ("Ducking threshold", self.threshold, 0.001, 1.0),
+            ("Ducking ratio", self.ratio, 1.0, 20.0),
+            ("Ducking attack", self.attack_ms, 0.01, 2000.0),
+            ("Ducking release", self.release_ms, 0.01, 9000.0),
+        ):
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(value)
+                or not low <= value <= high
+            ):
+                raise MergeError(f"{label} must be between {low:g} and {high:g}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +329,21 @@ class MergeOptions:
     file_color_adjustments: Mapping[Path, Mapping[str, float]] = field(
         default_factory=dict
     )
+    codec: VideoCodec = VideoCodec.H264
+    hw_accel: HwAccel = HwAccel.NONE
+    crf: int | None = None
+    target_size_mb: float | None = None
+    two_pass: bool | None = None
+    threads: int | None = None
+    transition: Transition | None = None
+    audio_crossfade: float = 0.0
+    title: TitleCard | None = None
+    captions: bool = False
+    file_captions: Mapping[Path, str] = field(default_factory=dict)
+    caption_style: TextStyle = field(default_factory=TextStyle)
+    watermark: Watermark | None = None
+    loudness_target: float | None = None
+    ducking: Ducking | None = None
 
     def __post_init__(self) -> None:
         _validate_interval(self.default_interval, "The default interval")
@@ -444,6 +657,100 @@ class MergeOptions:
             )
         ):
             raise MergeError("Background audio options require an audio source.")
+        self._validate_advanced()
+
+    def _validate_advanced(self) -> None:
+        def enum_of(enum_type, value, label):
+            try:
+                return enum_type(value)
+            except (TypeError, ValueError) as exc:
+                choices = ", ".join(item.value for item in enum_type)
+                raise MergeError(f"{label} must be one of: {choices}.") from exc
+
+        object.__setattr__(self, "codec", enum_of(VideoCodec, self.codec, "Codec"))
+        object.__setattr__(
+            self, "hw_accel", enum_of(HwAccel, self.hw_accel, "Hardware acceleration")
+        )
+        if self.crf is not None and (
+            not isinstance(self.crf, int)
+            or isinstance(self.crf, bool)
+            or not 0 <= self.crf <= 63
+        ):
+            raise MergeError("CRF must be a whole number from 0 to 63.")
+        if self.target_size_mb is not None:
+            if (
+                not isinstance(self.target_size_mb, (int, float))
+                or isinstance(self.target_size_mb, bool)
+                or not math.isfinite(self.target_size_mb)
+                or self.target_size_mb <= 0
+            ):
+                raise MergeError("Target file size must be a number of megabytes above zero.")
+            if self.bitrate is not None:
+                raise MergeError("Target file size cannot be combined with a bitrate.")
+        if self.crf is not None and (
+            self.bitrate is not None or self.target_size_mb is not None
+        ):
+            raise MergeError("CRF cannot be combined with a bitrate or target file size.")
+        if self.two_pass is not None and not isinstance(self.two_pass, bool):
+            raise MergeError("Two-pass must be true or false.")
+        if self.two_pass and self.bitrate is None and self.target_size_mb is None:
+            raise MergeError("Two-pass encoding needs a bitrate or a target file size.")
+        if self.threads is not None and (
+            not isinstance(self.threads, int)
+            or isinstance(self.threads, bool)
+            or not 1 <= self.threads <= 256
+        ):
+            raise MergeError("Thread count must be a whole number from 1 to 256.")
+        if self.transition is not None:
+            if not isinstance(self.transition, Transition):
+                raise MergeError("Transition must be a Transition.")
+            if self.split_screen or self.pip_mode:
+                raise MergeError(
+                    "Transitions apply to interleaved sections, not split-screen "
+                    "or picture-in-picture."
+                )
+        _validate_fade(self.audio_crossfade, "Audio crossfade")
+        if self.audio_crossfade > 5:
+            raise MergeError("Audio crossfade must be at most 5 seconds.")
+        if self.audio_crossfade and (self.split_screen or self.pip_mode):
+            raise MergeError(
+                "Audio crossfade applies to interleaved sections, not split-screen "
+                "or picture-in-picture."
+            )
+        if self.audio_crossfade and self.transition is not None:
+            raise MergeError(
+                "Audio crossfade is built into transitions; use one or the other."
+            )
+        if self.title is not None and not isinstance(self.title, TitleCard):
+            raise MergeError("Title must be a TitleCard.")
+        if not isinstance(self.captions, bool):
+            raise MergeError("Captions must be true or false.")
+        if not isinstance(self.caption_style, TextStyle):
+            raise MergeError("Caption style must be a TextStyle.")
+        captions: dict[Path, str] = {}
+        for path, text in self.file_captions.items():
+            resolved = Path(path).expanduser().resolve()
+            _validate_text(text, f"The caption for '{path}'")
+            if resolved in captions:
+                raise MergeError(f"A caption was specified more than once for '{path}'.")
+            captions[resolved] = text
+        object.__setattr__(self, "file_captions", MappingProxyType(captions))
+        if self.watermark is not None and not isinstance(self.watermark, Watermark):
+            raise MergeError("Watermark must be a Watermark.")
+        if self.loudness_target is not None and (
+            not isinstance(self.loudness_target, (int, float))
+            or isinstance(self.loudness_target, bool)
+            or not math.isfinite(self.loudness_target)
+            or not -70 <= self.loudness_target <= -5
+        ):
+            raise MergeError("Loudness target must be between -70 and -5 LUFS.")
+        if self.ducking is not None:
+            if not isinstance(self.ducking, Ducking):
+                raise MergeError("Ducking must be a Ducking.")
+            if self.audio_track is None and self.audio_from_video is None:
+                raise MergeError("Ducking requires a soundtrack (an audio source).")
+            if self.audio_mode is not AudioMode.MIX:
+                raise MergeError("Ducking requires audio mode 'mix'.")
 
     def scaled_layout(self, scale: float) -> MergeOptions:
         """These options with every pixel measurement multiplied by ``scale``.

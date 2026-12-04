@@ -17,7 +17,15 @@ from video_merger.cli import (
     _save_profile,
     build_parser,
 )
-from video_merger.gui.options import COLOR_FIELDS, DEFAULT_FILE_SETTINGS, DEFAULT_STATE
+from video_merger.encoding import DEFAULT_CRF
+from video_merger.gui.options import (
+    COLOR_FIELDS,
+    DEFAULT_FILE_SETTINGS,
+    DEFAULT_STATE,
+    DUCK_LEVELS,
+    SIZE_GOALS,
+    SMOOTH_CUT_SECONDS,
+)
 from video_merger.gui.job import CutClip
 from video_merger.models import MergeError
 from video_merger.schedule_plan import plan_from_clips
@@ -122,6 +130,8 @@ def build_cli_argv(
                 opt("--trim", f"{path}={part}")
         if mode == "split" and values.get("position"):
             opt("--position", f"{path}={values['position']}")
+        if str(values.get("caption", "")).strip():
+            opt("--caption", f"{path}={str(values['caption']).strip()}")
         colors = [
             f"{name}:{values[f'color_{name}']}"
             for name in COLOR_FIELDS
@@ -156,6 +166,10 @@ def build_cli_argv(
         opt("--fit", text("fit"))
     opt("--preset", text("encoder_preset"))
     opt("--bitrate", text("bitrate"))
+    _encoding_flags(text, opt, argv)
+    _look_flags(text, opt, argv, s, mode, any(
+        str(v.get("caption", "")).strip() for v in file_settings.values()))
+    _sound_flags(text, opt, argv, s)
     opt("--metadata-title", text("metadata_title"))
     opt("--log-file", text("log_file"))
     if text("ffmpeg") != "ffmpeg":
@@ -167,6 +181,84 @@ def build_cli_argv(
     if mode in ("interleave", "cuts"):
         opt("--export-plan", text("export_plan"))
     return [*argv, *(str(p) for p in paths)]
+
+
+def _encoding_flags(text, opt, argv: list[str]) -> None:
+    codec = text("codec") or "h264"
+    if codec != "h264":
+        opt("--codec", codec)
+    if text("hw_accel") not in ("", "none"):
+        opt("--hw", text("hw_accel"))
+    goal, rate_controlled = text("size_goal") or "balanced", bool(text("bitrate"))
+    if not rate_controlled:
+        if goal == "target" and text("target_size"):
+            opt("--target-size", f"{text('target_size')}MB")
+            rate_controlled = True
+        elif text("crf"):
+            opt("--crf", text("crf"))
+        elif goal in SIZE_GOALS and SIZE_GOALS[goal]:
+            opt("--crf", max(0, min(63, DEFAULT_CRF[_codec(codec)] + SIZE_GOALS[goal])))
+    else:
+        rate_controlled = True
+    if rate_controlled and text("two_pass") in ("on", "off"):
+        argv.append("--two-pass" if text("two_pass") == "on" else "--no-two-pass")
+    opt("--threads", text("threads"))
+
+
+def _codec(name: str):
+    from video_merger.models import VideoCodec
+
+    return VideoCodec(name)
+
+
+def _look_flags(text, opt, argv: list[str], s, mode: str, has_file_captions: bool) -> None:
+    if text("transition") and mode in ("interleave", "cuts"):
+        opt("--transition", text("transition"))
+        if text("transition_duration") not in ("", "0.5") and float(text("transition_duration")) != 0.5:
+            opt("--transition-duration", text("transition_duration"))
+    if text("title"):
+        opt("--title", text("title"))
+        if text("title_duration") and float(text("title_duration")) != 3.0:
+            opt("--title-duration", text("title_duration"))
+        if text("title_position") not in ("", "center"):
+            opt("--title-position", text("title_position"))
+        if text("title_size") and int(float(text("title_size"))) != 64:
+            opt("--title-size", int(float(text("title_size"))))
+    if s.get("captions") is True:
+        argv.append("--captions")
+    if s.get("captions") is True or has_file_captions:
+        if text("caption_position") not in ("", "bottom"):
+            opt("--caption-position", text("caption_position"))
+        if text("caption_size") and int(float(text("caption_size"))) != 36:
+            opt("--caption-size", int(float(text("caption_size"))))
+    if text("title") or s.get("captions") is True or has_file_captions:
+        if text("text_color") not in ("", "white"):
+            opt("--text-color", text("text_color"))
+        if s.get("text_box") is False:
+            argv.append("--no-text-box")
+        opt("--font", text("font"))
+    if text("watermark"):
+        opt("--watermark", text("watermark"))
+        if text("watermark_position") not in ("", "bottom-right"):
+            opt("--watermark-position", text("watermark_position"))
+        for flag, key, default in (("--watermark-size", "watermark_size", 15.0),
+                                   ("--watermark-opacity", "watermark_opacity", 100.0)):
+            if text(key) and float(text(key)) != default:
+                opt(flag, _fmt(float(text(key)) / 100))
+        if text("watermark_margin") and int(float(text("watermark_margin"))) != 16:
+            opt("--watermark-margin", int(float(text("watermark_margin"))))
+
+
+def _sound_flags(text, opt, argv: list[str], s) -> None:
+    if s.get("no_audio") is True:
+        return
+    if s.get("normalize") is True:
+        opt("--normalize", text("loudness_target") or "-16")
+    if s.get("smooth_cuts") is True and not text("transition"):
+        opt("--audio-crossfade", _fmt(SMOOTH_CUT_SECONDS))
+    if s.get("duck") is True and (text("audio_track") or text("audio_from_video")):
+        argv.append("--duck")
+        opt("--duck-ratio", _fmt(DUCK_LEVELS.get(text("duck_level") or "normal", 8.0)))
 
 
 def save_cli_profile(
@@ -272,6 +364,48 @@ def load_cli_profile(name: str) -> Session:
     put("fit", a.fit)
     put("encoder_preset", a.encoder_preset)
     put("bitrate", a.bitrate)
+    put("codec", a.codec)
+    put("hw_accel", a.hw_accel)
+    if a.target_size_mb is not None:
+        state["size_goal"] = "target"
+        put("target_size", _fmt(a.target_size_mb))
+    elif a.crf is not None:
+        matched = next((name for name, offset in SIZE_GOALS.items()
+                        if a.crf == DEFAULT_CRF[_codec(a.codec)] + offset), None)
+        if matched is not None:
+            state["size_goal"] = matched
+        else:
+            state["size_goal"] = "balanced"
+            put("crf", a.crf)
+    if a.two_pass is not None:
+        state["two_pass"] = "on" if a.two_pass else "off"
+    put("threads", a.threads)
+    put("transition", a.transition)
+    put("transition_duration", _fmt(a.transition_duration))
+    if a.title is not None:
+        put("title", a.title)
+    put("title_duration", _fmt(a.title_duration))
+    put("title_position", a.title_position)
+    put("title_size", a.title_size)
+    state["captions"] = bool(a.captions)
+    put("caption_position", a.caption_position)
+    put("caption_size", a.caption_size)
+    put("text_color", a.text_color)
+    state["text_box"] = bool(a.text_box)
+    put("font", a.font)
+    if a.watermark is not None:
+        put("watermark", a.watermark)
+    put("watermark_position", a.watermark_position)
+    put("watermark_size", _fmt(a.watermark_size * 100))
+    put("watermark_opacity", _fmt(a.watermark_opacity * 100))
+    put("watermark_margin", a.watermark_margin)
+    if a.loudness_target is not None:
+        state["normalize"] = True
+        put("loudness_target", _fmt(a.loudness_target))
+    state["smooth_cuts"] = bool(a.audio_crossfade)
+    if a.duck:
+        state["duck"] = True
+        state["duck_level"] = min(DUCK_LEVELS, key=lambda name: abs(DUCK_LEVELS[name] - a.duck_ratio))
     put("metadata_title", a.metadata_title)
     put("log_file", a.log_file)
     put("ffmpeg", a.ffmpeg)
@@ -295,6 +429,8 @@ def load_cli_profile(name: str) -> Session:
         item["trim"] = (item["trim"] + ";" if item["trim"] else "") + f"{_fmt(start)}:{_fmt(end)}"
     for path, row, column in a.split_positions:
         entry(path)["position"] = f"{row},{column}"
+    for path, text in a.file_caption:
+        entry(path)["caption"] = text
     for path, values in a.file_color:
         for name, number in values.items():
             entry(path)[f"color_{name}"] = _fmt(number)

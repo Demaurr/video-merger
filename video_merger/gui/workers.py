@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -12,12 +11,12 @@ from PySide6.QtCore import QObject, QRunnable, QThread, Signal
 from PySide6.QtGui import QImage
 
 from video_merger.cli import _format_merge_info
+from video_merger.encoding import detect_hardware_encoders
 from video_merger.gui.job import Job
 from video_merger.media import MediaError, probe_video
 from video_merger.merge import VideoMerger
 from video_merger.models import MergeCancelled, Segment
-
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+from video_merger.tools import extract_frame
 
 
 class _TaskSignals(QObject):
@@ -45,22 +44,13 @@ class ProbeTask(QRunnable):
             return
         self.signals.probed.emit(key, info)
         at = min(1.0, info.duration / 3) if info.duration else 0.0
-        command = [
-            self.ffmpeg, "-hide_banner", "-loglevel", "error",
-            "-ss", f"{at:.3f}", "-i", key, "-frames:v", "1",
-            "-vf", "scale=480:-2", "-f", "image2pipe", "-vcodec", "png", "pipe:1",
-        ]
         try:
-            result = subprocess.run(
-                command, capture_output=True, timeout=25, check=False,
-                creationflags=CREATE_NO_WINDOW,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+            data = extract_frame(self.path, at, max_width=480, ffmpeg=self.ffmpeg, timeout=25)
+        except MediaError:
             return
-        if result.returncode == 0 and result.stdout:
-            image = QImage.fromData(result.stdout, "PNG")
-            if not image.isNull():
-                self.signals.thumbnail.emit(key, image)
+        image = QImage.fromData(data, "PNG")
+        if not image.isNull():
+            self.signals.thumbnail.emit(key, image)
 
 
 class RenderWorker(QThread):
@@ -118,6 +108,23 @@ class RenderWorker(QThread):
         finally:
             if handle is not None:
                 handle.close()
+
+
+class HardwareWorker(QThread):
+    """Finds which graphics-card encoders work, without freezing the window."""
+
+    found = Signal(object)  # {HwAccel: [VideoCodec, ...]}
+
+    def __init__(self, ffmpeg: str, parent=None) -> None:
+        super().__init__(parent)
+        self.ffmpeg = ffmpeg
+
+    def run(self) -> None:
+        try:
+            result = detect_hardware_encoders(self.ffmpeg)
+        except Exception:
+            result = {}
+        self.found.emit(result)
 
 
 class InspectWorker(QThread):

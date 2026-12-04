@@ -6,12 +6,17 @@ import logging
 import math
 import os
 import re
+import shlex
 import shutil
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Sequence, TextIO
 
 from video_merger import __version__
+from video_merger.batch import BatchJob, BatchQueue, JobEvent, JobState
+from video_merger.events import JsonEvents
 from video_merger.engine import _output_layout
 from video_merger.media import MediaError, VideoInfo, probe_audio, probe_video
 from video_merger.merge import (
@@ -26,7 +31,21 @@ from video_merger.merge import (
     _preview_output_path,
     _validate_resolution,
 )
-from video_merger.models import ColorAdjustment, ENCODING_PRESETS, Segment
+from video_merger.models import (
+    ColorAdjustment,
+    Ducking,
+    ENCODING_PRESETS,
+    HwAccel,
+    Segment,
+    TEXT_POSITIONS,
+    TextStyle,
+    TitleCard,
+    Transition,
+    TransitionKind,
+    VideoCodec,
+    WATERMARK_POSITIONS,
+    Watermark,
+)
 from video_merger.schedule_plan import (
     SchedulePlan,
     load_schedule_plan,
@@ -387,6 +406,115 @@ def _bitrate(value: str) -> str:
             "(for example 5M)"
         )
     return value
+
+
+def _size_mb(value: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?|\.\d+)\s*([kKmMgG][bB]?)?", str(value).strip())
+    if match is None:
+        raise argparse.ArgumentTypeError(
+            "size must be a number optionally followed by KB, MB, or GB (for example 25MB)"
+        )
+    number = float(match[1])
+    unit = (match[2] or "M")[0].upper()
+    size = number * {"K": 1 / 1024, "M": 1, "G": 1024}[unit]
+    if size <= 0:
+        raise argparse.ArgumentTypeError("size must be greater than zero")
+    return size
+
+
+def _crf(value: str) -> int:
+    try:
+        crf = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("CRF must be a whole number") from exc
+    if not 0 <= crf <= 63:
+        raise argparse.ArgumentTypeError("CRF must be between 0 and 63")
+    return crf
+
+
+def _thread_count(value: str) -> int:
+    try:
+        count = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a whole number") from exc
+    if not 1 <= count <= 256:
+        raise argparse.ArgumentTypeError("must be between 1 and 256")
+    return count
+
+
+def _worker_count(value: str) -> int:
+    try:
+        count = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a whole number") from exc
+    if not 1 <= count <= 64:
+        raise argparse.ArgumentTypeError("must be between 1 and 64")
+    return count
+
+
+def _lufs(value: str) -> float:
+    try:
+        target = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("loudness must be a number of LUFS") from exc
+    if not math.isfinite(target) or not -70 <= target <= -5:
+        raise argparse.ArgumentTypeError("loudness must be between -70 and -5 LUFS")
+    return target
+
+
+def _fraction(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not math.isfinite(number) or not 0 < number <= 1:
+        raise argparse.ArgumentTypeError("must be above 0 and at most 1")
+    return number
+
+
+def _positive_number(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return number
+
+
+def _text_size(value: str) -> int:
+    try:
+        size = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("font size must be a whole number") from exc
+    if not 8 <= size <= 400:
+        raise argparse.ArgumentTypeError("font size must be between 8 and 400")
+    return size
+
+
+def _pixels(value: str) -> int:
+    try:
+        pixels = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a whole number of pixels") from exc
+    if not 0 <= pixels <= 1000:
+        raise argparse.ArgumentTypeError("must be between 0 and 1000 pixels")
+    return pixels
+
+
+def _file_caption(value: str) -> tuple[Path, str]:
+    # The text may contain "=" (so may a path, rarely): split after the file
+    # extension when there is one, otherwise at the first "=".
+    match = re.fullmatch(r"(.+?\.[A-Za-z0-9]{1,5})=(.+)", value, re.S)
+    if match is not None:
+        path_text, text = match[1], match[2]
+    else:
+        path_text, separator, text = value.partition("=")
+        if not separator:
+            raise argparse.ArgumentTypeError("expected VIDEO=TEXT")
+    if not path_text or not text.strip():
+        raise argparse.ArgumentTypeError("expected VIDEO=TEXT")
+    return Path(path_text), text
 
 
 def _nonnegative_duration(value: str) -> float:
@@ -920,6 +1048,172 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TITLE",
         help="set the output video's title metadata",
     )
+    encoding = parser.add_argument_group("encoding")
+    encoding.add_argument(
+        "--codec",
+        choices=[codec.value for codec in VideoCodec],
+        default=VideoCodec.H264.value,
+        help="video codec (default: h264)",
+    )
+    encoding.add_argument(
+        "--hw",
+        choices=[accel.value for accel in HwAccel],
+        default=HwAccel.NONE.value,
+        dest="hw_accel",
+        help="hardware encoder: auto detects what works and falls back to the "
+        "CPU; or name one of nvenc, qsv, amf, videotoolbox (default: none)",
+    )
+    encoding.add_argument(
+        "--crf",
+        type=_crf,
+        default=None,
+        metavar="N",
+        help="constant quality, lower is better (defaults: h264 20, h265 24, "
+        "av1 30, vp9 31)",
+    )
+    encoding.add_argument(
+        "--target-size",
+        type=_size_mb,
+        default=None,
+        dest="target_size_mb",
+        metavar="SIZE",
+        help="aim for this file size, such as 25MB; uses two-pass when the encoder can",
+    )
+    encoding.add_argument(
+        "--two-pass",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="two-pass encoding for --bitrate or --target-size (default: on when possible)",
+    )
+    encoding.add_argument(
+        "--threads",
+        type=_thread_count,
+        default=None,
+        metavar="N",
+        help="limit the encoder's CPU threads",
+    )
+    look = parser.add_argument_group("transitions, text and logo")
+    look.add_argument(
+        "--transition",
+        choices=[kind.value for kind in TransitionKind],
+        default=None,
+        help="blend between sections instead of cutting",
+    )
+    look.add_argument(
+        "--transition-duration",
+        type=_positive_number,
+        default=0.5,
+        metavar="SECONDS",
+        help="length of each transition (default: 0.5; shortened for short sections)",
+    )
+    look.add_argument("--title", default=None, metavar="TEXT", help="title text over the start")
+    look.add_argument(
+        "--title-duration", type=_positive_number, default=3.0, metavar="SECONDS",
+        help="how long the title stays (default: 3)",
+    )
+    look.add_argument(
+        "--title-position", choices=TEXT_POSITIONS, default="center",
+        help="title position (default: center)",
+    )
+    look.add_argument("--title-size", type=_text_size, default=64, help="title font size (default: 64)")
+    look.add_argument(
+        "--captions",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="label each section with its source file name",
+    )
+    look.add_argument(
+        "--caption",
+        action="append",
+        type=_file_caption,
+        default=[],
+        dest="file_caption",
+        metavar="VIDEO=TEXT",
+        help="custom caption for one input (repeatable); overrides the file name",
+    )
+    look.add_argument(
+        "--caption-position", choices=TEXT_POSITIONS, default="bottom",
+        help="caption position (default: bottom)",
+    )
+    look.add_argument("--caption-size", type=_text_size, default=36, help="caption font size (default: 36)")
+    look.add_argument("--font", type=Path, default=None, metavar="FILE", help="font file for titles and captions")
+    look.add_argument("--text-color", default="white", metavar="COLOR", help="text color (default: white)")
+    look.add_argument(
+        "--text-box",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="draw a translucent box behind text (default: on)",
+    )
+    look.add_argument("--watermark", type=Path, default=None, metavar="IMAGE", help="logo image laid over the output")
+    look.add_argument(
+        "--watermark-position", choices=WATERMARK_POSITIONS, default="bottom-right",
+        help="logo position (default: bottom-right)",
+    )
+    look.add_argument(
+        "--watermark-size", type=_fraction, default=0.15, metavar="FRACTION",
+        help="logo width as a fraction of the output width (default: 0.15)",
+    )
+    look.add_argument(
+        "--watermark-opacity", type=_fraction, default=1.0, metavar="FRACTION",
+        help="logo opacity from 0 to 1 (default: 1)",
+    )
+    look.add_argument(
+        "--watermark-margin", type=_pixels, default=16, metavar="PIXELS",
+        help="distance from the edge (default: 16)",
+    )
+    sound = parser.add_argument_group("loudness")
+    sound.add_argument(
+        "--normalize",
+        nargs="?",
+        const=-16.0,
+        default=None,
+        type=_lufs,
+        dest="loudness_target",
+        metavar="LUFS",
+        help="bring every clip to the same loudness (EBU R128; default -16 LUFS)",
+    )
+    sound.add_argument(
+        "--duck",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="lower the soundtrack under clip audio (implies --audio-mode mix)",
+    )
+    sound.add_argument("--duck-threshold", type=_fraction, default=0.03, metavar="LEVEL", help="clip level that triggers ducking, 0-1 (default: 0.03)")
+    sound.add_argument("--duck-ratio", type=_positive_number, default=8.0, metavar="RATIO", help="how hard to duck (default: 8)")
+    sound.add_argument("--duck-attack", type=_positive_number, default=20.0, metavar="MS", help="how fast the soundtrack drops (default: 20)")
+    sound.add_argument("--duck-release", type=_positive_number, default=400.0, metavar="MS", help="how fast it recovers (default: 400)")
+    sound.add_argument(
+        "--audio-crossfade",
+        type=_nonnegative_duration,
+        default=0.0,
+        metavar="SECONDS",
+        help="short fade at every section boundary to remove clicks (default: off)",
+    )
+    parser.add_argument(
+        "--progress-json",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="write progress as one JSON object per line on standard output "
+        "(for scripts and other programs); human messages stay on standard error",
+    )
+    batch = parser.add_argument_group("batch")
+    batch.add_argument(
+        "--batch",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="run many merges from a job file (a .json manifest, or one command line per line); "
+        "other options given here apply to every job",
+    )
+    batch.add_argument("--batch-workers", type=_worker_count, default=1, metavar="N", help="jobs to run in parallel (default: 1)")
+    batch.add_argument("--batch-retries", type=int, default=0, metavar="N", help="extra attempts for a failed job (default: 0)")
+    batch.add_argument(
+        "--stop-on-error",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="skip the remaining jobs after one fails",
+    )
+    batch.add_argument("--batch-report", type=Path, default=None, metavar="FILE", help="write the results as JSON")
     parser.add_argument(
         "--log-file",
         type=Path,
@@ -1130,6 +1424,8 @@ def _serialized_profile_value(dest: str, value: object) -> object:
             else:
                 serialized.append(f"{path}={setting}")
         return serialized
+    if dest == "file_caption":
+        return [f"{path}={text}" for path, text in value]
     if dest == "file_color":
         return [
             f"{path}="
@@ -1152,7 +1448,11 @@ def _save_profile(
     name: str,
 ) -> Path:
     path = _profile_file(name)
-    excluded = {"info", "info_requested", "profile", "save_profile"}
+    excluded = {
+        "info", "info_requested", "profile", "save_profile",
+        "batch", "batch_workers", "batch_retries", "stop_on_error", "batch_report",
+        "progress_json",
+    }
     values = {
         "schema_version": PROFILE_SCHEMA_VERSION,
         **{
@@ -1220,6 +1520,42 @@ def _format_color_adjustment(adjustment: ColorAdjustment) -> str:
     )
 
 
+def _format_advanced_settings(options: MergeOptions) -> list[str]:
+    """Report lines for the optional features; nothing for ones left at default."""
+    lines: list[str] = []
+    if options.codec is not VideoCodec.H264 or options.hw_accel is not HwAccel.NONE:
+        lines.append(
+            f"Codec: {options.codec.value}"
+            + (
+                f" (hardware: {options.hw_accel.value})"
+                if options.hw_accel is not HwAccel.NONE
+                else ""
+            )
+        )
+    if options.two_pass is not None:
+        lines.append(f"Two-pass: {'on' if options.two_pass else 'off'}")
+    if options.threads is not None:
+        lines.append(f"Encoder threads: {options.threads}")
+    if options.transition is not None:
+        lines.append(
+            f"Transition: {options.transition.kind.value}, "
+            f"{options.transition.duration:g} seconds"
+        )
+    if options.audio_crossfade:
+        lines.append(f"Audio crossfade: {options.audio_crossfade:g} seconds")
+    if options.title is not None:
+        lines.append(f"Title: {options.title.text!r} for {options.title.duration:g} seconds")
+    if options.captions or options.file_captions:
+        lines.append("Captions: " + ("file names" if options.captions else "custom only"))
+    if options.watermark is not None:
+        lines.append(f"Watermark: {options.watermark.path}")
+    if options.loudness_target is not None:
+        lines.append(f"Loudness normalisation: {options.loudness_target:g} LUFS")
+    if options.ducking is not None:
+        lines.append("Soundtrack ducking: on")
+    return lines
+
+
 def _format_output_settings(
     options: MergeOptions,
     *,
@@ -1231,10 +1567,15 @@ def _format_output_settings(
     quality = (
         f"target bitrate {options.bitrate}"
         if options.bitrate is not None
+        else f"target size {options.target_size_mb:g} MB"
+        if options.target_size_mb is not None
+        else f"CRF {options.crf}"
+        if options.crf is not None
         else f"CRF {32 if options.preview else 20}"
     )
     audio_source = options.audio_track or options.audio_from_video
     return [
+        *_format_advanced_settings(options),
         f"Encoding preset: {preset}",
         f"Video quality: {quality}",
         f"Metadata title: {options.metadata_title or 'not set'}",
@@ -1293,9 +1634,67 @@ def _merge_options(
         encoder_preset=args.encoder_preset,
         bitrate=args.bitrate,
         metadata_title=args.metadata_title,
+        codec=VideoCodec(args.codec),
+        hw_accel=HwAccel(args.hw_accel),
+        crf=args.crf,
+        target_size_mb=args.target_size_mb,
+        two_pass=args.two_pass,
+        threads=args.threads,
+        transition=(
+            Transition(TransitionKind(args.transition), args.transition_duration)
+            if args.transition
+            else None
+        ),
+        audio_crossfade=args.audio_crossfade,
+        title=(
+            TitleCard(
+                args.title,
+                args.title_duration,
+                TextStyle(
+                    font_size=args.title_size,
+                    color=args.text_color,
+                    position=args.title_position,
+                    font_file=args.font,
+                    box=args.text_box,
+                ),
+            )
+            if args.title is not None
+            else None
+        ),
+        captions=args.captions,
+        file_captions=_caption_mapping(args.file_caption),
+        caption_style=TextStyle(
+            font_size=args.caption_size,
+            color=args.text_color,
+            position=args.caption_position,
+            font_file=args.font,
+            box=args.text_box,
+        ),
+        watermark=(
+            Watermark(
+                args.watermark,
+                args.watermark_position,
+                args.watermark_size,
+                args.watermark_opacity,
+                args.watermark_margin,
+            )
+            if args.watermark is not None
+            else None
+        ),
+        loudness_target=args.loudness_target,
+        ducking=(
+            Ducking(
+                args.duck_threshold,
+                args.duck_ratio,
+                args.duck_attack,
+                args.duck_release,
+            )
+            if args.duck
+            else None
+        ),
         audio_track=args.audio_track,
         audio_from_video=args.audio_from_video,
-        audio_mode=AudioMode(args.audio_mode),
+        audio_mode=AudioMode.MIX if args.duck else AudioMode(args.audio_mode),
         audio_volume=args.volume,
         background_audio_volume=(
             args.audio_volume if args.audio_volume is not None else 1.0
@@ -1316,6 +1715,16 @@ def _merge_options(
         ffmpeg=args.ffmpeg,
         ffprobe=args.ffprobe,
     )
+
+
+def _caption_mapping(values: Sequence[tuple[Path, str]]) -> dict[Path, str]:
+    captions: dict[Path, str] = {}
+    for path, text in values:
+        resolved = path.expanduser().resolve()
+        if resolved in captions:
+            raise MergeError(f"A caption was specified more than once for '{path}'.")
+        captions[resolved] = text
+    return captions
 
 
 def _file_color_mapping(
@@ -1937,13 +2346,27 @@ def _run_main(
             file=sys.stderr,
             flush=True,
         )
+        events = JsonEvents(sys.stdout) if args.progress_json else None
+        if events is not None:
+            events.start(inputs=[str(path) for path in args.inputs], output=str(output))
+
+        def on_ffmpeg_message(message: str) -> None:
+            if logger is not None:
+                logger.warning("FFmpeg: %s", message)
+            if events is not None:
+                events.log(message)
+
         VideoMerger(options).merge(
             args.inputs,
             args.output,
-            progress_callback=_progress_reporter(logger=logger),
+            progress_callback=(
+                events.progress
+                if events is not None
+                else _progress_reporter(logger=logger)
+            ),
             log_callback=(
-                (lambda message: logger.warning("FFmpeg: %s", message))
-                if logger is not None
+                on_ffmpeg_message
+                if logger is not None or events is not None
                 else None
             ),
             schedule=(
@@ -1953,6 +2376,8 @@ def _run_main(
         )
     except KeyboardInterrupt:
         # The engine has already stopped FFmpeg and removed its temporary files.
+        if args.progress_json:
+            JsonEvents(sys.stdout).cancelled()
         print(file=sys.stderr)
         print(f"{parser.prog}: cancelled", file=sys.stderr)
         if logger is not None:
@@ -1961,34 +2386,37 @@ def _run_main(
     except MergeError as exc:
         if logger is not None:
             logger.error("Merge failed: %s", exc)
+        if args.progress_json:
+            JsonEvents(sys.stdout).error(str(exc))
         print(file=sys.stderr)
         print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 1
     output = _preview_output_path(args.output) if args.preview else args.output
-    print(f"Created {output}")
+    if args.progress_json:
+        events.done(output=str(output))
+    else:
+        print(f"Created {output}")
     if logger is not None:
         logger.info("Created output: %s", output)
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    argument_values = list(argv) if argv is not None else sys.argv[1:]
+def _parse_command_line(
+    parser: argparse.ArgumentParser,
+    argument_values: Sequence[str],
+) -> argparse.Namespace:
+    """Parse ``argument_values`` with profile defaults and the fix-ups main() applies."""
     profile_parser = argparse.ArgumentParser(add_help=False)
     profile_parser.add_argument("--profile")
-    try:
-        profile_args, _ = profile_parser.parse_known_args(argument_values)
-        profile_defaults = (
-            _load_profile(parser, profile_args.profile)
-            if profile_args.profile is not None
-            else {}
-        )
-    except (MergeError, OSError) as exc:
-        print(f"{parser.prog}: {exc}", file=sys.stderr)
-        return 1
+    profile_args, _ = profile_parser.parse_known_args(list(argument_values))
+    profile_defaults = (
+        _load_profile(parser, profile_args.profile)
+        if profile_args.profile is not None
+        else {}
+    )
     builtin_defaults = {action.dest: action.default for action in parser._actions}
     parser.set_defaults(**profile_defaults)
-    args = parser.parse_args(argument_values)
+    args = parser.parse_args(list(argument_values))
     _apply_cli_profile_overrides(
         parser, args, argument_values, profile_defaults, builtin_defaults
     )
@@ -2009,6 +2437,289 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if not _option_was_supplied(argument_values, fit_action):
             args.fit = FitMode.CROP.value
+    return args
+
+
+_BATCH_VALUE_OPTIONS = ("--batch", "--batch-workers", "--batch-retries", "--batch-report")
+_BATCH_FLAG_OPTIONS = ("--stop-on-error", "--no-stop-on-error")
+
+
+def _strip_batch_args(argv: Sequence[str]) -> list[str]:
+    """``argv`` without the options that only control the batch itself."""
+    kept: list[str] = []
+    skip_value = False
+    for argument in argv:
+        if skip_value:
+            skip_value = False
+            continue
+        if argument in _BATCH_VALUE_OPTIONS:
+            skip_value = True
+            continue
+        if argument in _BATCH_FLAG_OPTIONS or any(
+            argument.startswith(f"{option}=") for option in _BATCH_VALUE_OPTIONS
+        ):
+            continue
+        kept.append(argument)
+    return kept
+
+
+def _split_command_line(line: str) -> list[str]:
+    if os.name == "nt":
+        # POSIX mode would eat the backslashes in Windows paths.
+        return [
+            token[1:-1] if len(token) > 1 and token[0] == token[-1] and token[0] in "\"'" else token
+            for token in shlex.split(line, posix=False)
+        ]
+    return shlex.split(line)
+
+
+def _read_batch_file(path: Path) -> tuple[list[list[str]], dict[str, object]]:
+    """Job command lines (and manifest-level settings) from a batch file."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise MergeError(f"Could not read batch file '{path}': {exc}") from exc
+    settings: dict[str, object] = {}
+    jobs: list[list[str]] = []
+    if path.suffix.lower() == ".json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise MergeError(f"Could not parse batch file '{path}': {exc.msg}.") from exc
+        if isinstance(data, list):
+            data = {"jobs": data}
+        if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+            raise MergeError("A batch manifest needs a \"jobs\" list.")
+        unknown = set(data) - {"jobs", "defaults", "workers", "retries", "stop_on_error"}
+        if unknown:
+            raise MergeError(f"Unknown batch manifest setting: {', '.join(sorted(unknown))}.")
+        settings = {key: value for key, value in data.items() if key not in {"jobs", "defaults"}}
+
+        def as_args(entry: object, label: str) -> list[str]:
+            if isinstance(entry, dict):
+                entry = entry.get("args")
+            if isinstance(entry, str):
+                return _split_command_line(entry)
+            if isinstance(entry, list) and all(isinstance(item, str) for item in entry):
+                return list(entry)
+            raise MergeError(f"{label} must be a command line string or a list of strings.")
+
+        defaults = as_args(data.get("defaults", []), "Batch defaults")
+        for number, entry in enumerate(data["jobs"], 1):
+            jobs.append([*defaults, *as_args(entry, f"Job {number}")])
+    else:
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                jobs.append(_split_command_line(line))
+    if not jobs:
+        raise MergeError(f"Batch file '{path}' contains no jobs.")
+    return jobs, settings
+
+
+def _job_from_args(args: argparse.Namespace, parser: argparse.ArgumentParser) -> BatchJob:
+    """Turn parsed command-line arguments into a queueable job."""
+    split_mode = args.split_screen
+    if args.clip and (args.import_plan is not None or split_mode or args.pip_mode):
+        parser.error("--clip cannot be combined with --import-plan, --split, or --pip")
+    if args.pip_mode and split_mode:
+        parser.error("--pip cannot be combined with split-screen options")
+    plan = (
+        plan_from_clips(args.clip)
+        if args.clip
+        else load_schedule_plan(args.import_plan)
+        if args.import_plan is not None and not split_mode
+        else None
+    )
+    inputs = list(args.inputs) or (list(plan.inputs) if plan is not None else [])
+    if len(inputs) < 2:
+        parser.error("provide at least two input videos")
+    if args.pip_mode and len(inputs) != 2:
+        parser.error("--pip requires exactly two input videos")
+
+    def keyed(pairs: Sequence[tuple[Path, object]], label: str) -> dict[Path, object]:
+        result: dict[Path, object] = {}
+        for path, value in pairs:
+            resolved = path.expanduser().resolve()
+            if resolved in result:
+                raise MergeError(f"{label} specified more than once for '{path}'.")
+            result[resolved] = value
+        return result
+
+    file_trims: dict[Path, list[tuple[float, float]]] = {}
+    if not split_mode:
+        for path, trim in args.trim:
+            file_trims.setdefault(path.expanduser().resolve(), []).append(trim)
+    options = _merge_options(
+        args,
+        {} if split_mode else keyed(args.file_interval, "Interval"),
+        file_trims,
+        keyed(args.file_speed, "Speed"),
+        {} if split_mode else keyed(args.weight, "Weight"),
+    )
+    if args.input_order is not None:
+        options.resolved_input_order(len(inputs))
+    return BatchJob(
+        inputs,
+        args.output,
+        options,
+        schedule=plan.segments if plan is not None else None,
+        export_plan=args.export_plan if not split_mode else None,
+    )
+
+
+def _run_batch(args: argparse.Namespace, argv: Sequence[str]) -> int:
+    prog = "video-merger"
+    if args.inputs:
+        print(f"{prog}: list videos inside the batch file, not on the command line.", file=sys.stderr)
+        return 2
+    try:
+        commands, manifest = _read_batch_file(args.batch.expanduser())
+    except MergeError as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 1
+    shared = _strip_batch_args(argv)
+    jobs: list[BatchJob] = []
+    problems: list[str] = []
+    for number, command in enumerate(commands, 1):
+        parser = build_parser()
+
+        def fail(message: str, _parser: argparse.ArgumentParser = parser) -> None:
+            raise MergeError(message)
+
+        parser.error = fail  # type: ignore[method-assign]
+        try:
+            job_args = _parse_command_line(parser, [*shared, *command])
+            if job_args.batch is not None:
+                raise MergeError("a job cannot start another batch")
+            jobs.append(_job_from_args(job_args, parser))
+        except (MergeError, OSError) as exc:
+            problems.append(f"job {number}: {exc}")
+        except SystemExit:
+            problems.append(f"job {number}: invalid arguments")
+    if problems:
+        print(f"{prog}: the batch was not started:", file=sys.stderr)
+        for problem in problems:
+            print(f"  {problem}", file=sys.stderr)
+        return 2
+
+    workers = args.batch_workers if args.batch_workers != 1 else int(manifest.get("workers", 1))
+    retries = args.batch_retries or int(manifest.get("retries", 0))
+    stop = args.stop_on_error or bool(manifest.get("stop_on_error", False))
+    try:
+        queue = BatchQueue(workers, max_attempts=retries + 1, stop_on_failure=stop, paused=True)
+    except MergeError as exc:
+        print(f"{prog}: {exc}", file=sys.stderr)
+        return 2
+
+    numbers = {job.id: index for index, job in enumerate(jobs, 1)}
+    printed: dict[str, int] = {}
+    lock = threading.Lock()
+    stream = JsonEvents(sys.stdout) if args.progress_json else None
+
+    def report_json(event: JobEvent) -> None:
+        job = event.job
+        if job is None or stream is None:
+            return
+        number, identity = numbers[job.id], {"id": job.id, "name": job.name}
+        if event.kind == "started":
+            stream.start(job=number, inputs=[str(p) for p in job.inputs],
+                         output=str(job.actual_output), attempt=job.attempts, **identity)
+        elif event.kind == "progress":
+            stream.progress(job.progress, 1.0, job.speed, job=number, **identity)
+        elif event.kind == "log":
+            stream.log(event.message, job=number, **identity)
+        elif event.kind == "retrying":
+            stream.emit("retry", job=number, message=event.message, **identity)
+        elif event.kind == "done":
+            stream.done(job=number, output=str(job.actual_output), **identity)
+        elif event.kind == "failed":
+            stream.error(event.message, job=number, **identity)
+        elif event.kind == "cancelled":
+            stream.cancelled(job=number, **identity)
+
+    def report(event: JobEvent) -> None:
+        job = event.job
+        if job is None:
+            return
+        report_json(event)
+        tag = f"[{numbers[job.id]}/{len(jobs)}]"
+        with lock:
+            if event.kind == "started":
+                print(f"{tag} started {job.name}", file=sys.stderr, flush=True)
+            elif event.kind == "progress":
+                step = int(job.progress * 10) * 10
+                if step > printed.get(job.id, 0) and step < 100:
+                    printed[job.id] = step
+                    print(f"{tag} {job.name} {step}%", file=sys.stderr, flush=True)
+            elif event.kind == "retrying":
+                print(f"{tag} {job.name} failed ({event.message}); retrying", file=sys.stderr, flush=True)
+            elif event.kind == "done":
+                print(f"{tag} done {job.name} in {job.elapsed:.1f}s", file=sys.stderr, flush=True)
+                if stream is None:
+                    print(f"Created {job.actual_output}", flush=True)
+            elif event.kind == "failed":
+                print(f"{tag} FAILED {job.name}: {event.message}", file=sys.stderr, flush=True)
+            elif event.kind == "cancelled":
+                print(f"{tag} cancelled {job.name}", file=sys.stderr, flush=True)
+
+    queue.subscribe(report)
+    interrupted = False
+    try:
+        try:
+            queue.add_many(jobs)
+        except MergeError as exc:
+            queue.shutdown(cancel=True)
+            print(f"{prog}: {exc}", file=sys.stderr)
+            return 2
+        print(f"Running {len(jobs)} jobs with {workers} worker(s)...", file=sys.stderr, flush=True)
+        if stream is not None:
+            stream.emit("batch_start", jobs=len(jobs), workers=workers)
+        queue.resume()
+        try:
+            while not queue.wait(0.2):
+                pass
+        except KeyboardInterrupt:
+            interrupted = True
+            print(f"\n{prog}: cancelling...", file=sys.stderr, flush=True)
+            queue.shutdown(cancel=True)
+    finally:
+        queue.shutdown(cancel=False if not interrupted else True)
+
+    summary = queue.summary()
+    if stream is not None:
+        stream.emit("batch_done", summary=summary)
+    print(
+        "Batch finished: "
+        f"{summary['done']} done, {summary['failed']} failed, {summary['cancelled']} cancelled.",
+        file=sys.stderr,
+    )
+    if args.batch_report is not None:
+        try:
+            args.batch_report.expanduser().write_text(
+                json.dumps(
+                    {"summary": summary, "jobs": [job.to_dict() for job in jobs]}, indent=2
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"{prog}: could not write the report: {exc}", file=sys.stderr)
+    if interrupted:
+        return 130
+    return 1 if summary["failed"] else 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    argument_values = list(argv) if argv is not None else sys.argv[1:]
+    try:
+        args = _parse_command_line(parser, argument_values)
+    except (MergeError, OSError) as exc:
+        print(f"{parser.prog}: {exc}", file=sys.stderr)
+        return 1
+    if args.batch is not None:
+        return _run_batch(args, argument_values)
     if args.save_profile is not None:
         try:
             _merge_options(args, {}, {}, {}, {})

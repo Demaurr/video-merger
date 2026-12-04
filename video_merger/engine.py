@@ -9,14 +9,34 @@ import tempfile
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
-from video_merger.filters import _filter_graph
+from video_merger.encoding import (
+    EncoderChoice,
+    audio_arguments,
+    audio_bitrate_kbps,
+    check_container,
+    container_arguments,
+    format_bitrate,
+    pass_plans,
+    quality_arguments,
+    resolve_encoder,
+    software_fallback,
+    video_bitrate_for_size,
+    wants_two_pass,
+)
+from video_merger.filters import (
+    GraphExtras,
+    _filter_graph,
+    transitioned_duration,
+)
+from video_merger.process import run_ffmpeg, start_ffmpeg
 from video_merger.media import (
-    NO_WINDOW,
     MediaError,
     VideoInfo,
+    measure_loudness,
     probe_audio,
     probe_audio_duration,
     probe_video,
@@ -25,6 +45,7 @@ from video_merger.models import (
     AudioMode,
     FitMode,
     InterleaveStrategy,
+    MAX_TRANSITION_SEGMENTS,
     MergeCancelled,
     MergeError,
     MergeOptions,
@@ -129,6 +150,13 @@ class VideoMerger:
                 probe_audio(audio_track, self.options.ffprobe)
             except MediaError as exc:
                 raise MergeError(str(exc)) from exc
+        watermark = self.options.watermark
+        if watermark is not None and not watermark.path.is_file():
+            raise MergeError(f"Watermark image does not exist: '{watermark.path}'.")
+        check_container(self.options.codec, output)
+        encoder = resolve_encoder(self.options)
+        if encoder.note and log_callback is not None:
+            log_callback(encoder.note)
 
         if self.options.split_screen:
             unmatched_speeds = set(self.options.file_speeds) - set(resolved_inputs)
@@ -232,7 +260,15 @@ class VideoMerger:
                 output=output,
             )
         if not self.options.split_screen and not self.options.pip_mode:
-            total_duration = sum(segment.output_duration for segment in segments)
+            if (
+                self.options.transition is not None
+                and len(segments) > MAX_TRANSITION_SEGMENTS
+            ):
+                raise MergeError(
+                    f"Transitions support at most {MAX_TRANSITION_SEGMENTS} sections "
+                    f"but this merge has {len(segments)}; use a longer interval."
+                )
+            total_duration = transitioned_duration(segments, self.options.transition)
         width, height, layout = _output_layout(self.options, videos[0])
         split_grid = None
         split_positions = None
@@ -258,6 +294,19 @@ class VideoMerger:
             else None
         )
         include_audio = not self.options.no_audio
+        watermark_index = (
+            len(resolved_inputs) + (1 if audio_track_index is not None else 0)
+            if watermark is not None
+            else None
+        )
+        extras = self._graph_extras(
+            resolved_inputs,
+            videos,
+            watermark_index,
+            include_audio,
+            cancel_event,
+            log_callback,
+        )
         filter_graph = _filter_graph(
             videos,
             segments,
@@ -292,10 +341,12 @@ class VideoMerger:
             pip_border_color=self.options.pip_border_color,
             pip_border_width=layout.pip_border_width,
             color_adjustments=color_adjustments,
+            extras=extras,
         )
 
         temporary_output: Path | None = None
         filter_path: Path | None = None
+        pass_dir: Path | None = None
         try:
             output_fd, temporary_name = tempfile.mkstemp(
                 prefix=f".{output.stem}.",
@@ -317,7 +368,7 @@ class VideoMerger:
                 filter_file.write(filter_graph)
                 filter_path = Path(filter_file.name)
 
-            command = [
+            base = [
                 self.options.ffmpeg,
                 "-hide_banner",
                 "-nostdin",  # never read the terminal / parent's stdin
@@ -331,8 +382,8 @@ class VideoMerger:
                     and videos[input_index].duration / per_video_speeds[input_index]
                     < total_duration
                 ) or (self.options.pip_mode and input_index == 1):
-                    command.extend(["-stream_loop", "-1"])
-                command.extend(["-i", str(path)])
+                    base.extend(["-stream_loop", "-1"])
+                base.extend(["-i", str(path)])
             if audio_track is not None and include_audio:
                 loops = _audio_loop_count(
                     probe_audio_duration(audio_track, self.options.ffprobe),
@@ -340,61 +391,55 @@ class VideoMerger:
                     + max(0.0, total_duration - self.options.audio_delay),
                 )
                 if loops:
-                    command.extend(["-stream_loop", str(loops)])
-                command.extend(["-i", str(audio_track)])
-            command.extend(
+                    base.extend(["-stream_loop", str(loops)])
+                base.extend(["-i", str(audio_track)])
+            if watermark is not None:
+                base.extend(["-i", str(watermark.path)])
+            base.extend(
                 [*_filter_script_option(self.options.ffmpeg), str(filter_path), "-map", "[outv]"]
             )
             if include_audio:
-                command.extend(["-map", "[outa]"])
+                base.extend(["-map", "[outa]"])
             if self.options.split_screen or self.options.pip_mode:
-                command.extend(["-t", f"{total_duration:.9f}"])
-            command.extend(
-                [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    self.options.encoder_preset
-                    or ("ultrafast" if self.options.preview else "veryfast"),
-                ]
-            )
-            if self.options.bitrate is not None:
-                command.extend(["-b:v", self.options.bitrate])
-            else:
-                command.extend(
-                    ["-crf", "32" if self.options.preview else "20"]
+                base.extend(["-t", f"{total_duration:.9f}"])
+
+            def encode(choice: EncoderChoice) -> None:
+                commands = self._encode_commands(
+                    base,
+                    choice,
+                    output,
+                    temporary_output,
+                    total_duration,
+                    include_audio,
+                    pass_dir,
                 )
-            if include_audio:
-                command.extend(
-                    ["-c:a", "aac", "-b:a", "96k" if self.options.preview else "192k"]
-                )
-            if self.options.metadata_title is not None:
-                command.extend(["-metadata", f"title={self.options.metadata_title}"])
-            if output.suffix.lower() in {
-                ".mp4",
-                ".m4v",
-                ".mov",
-                ".3gp",
-                ".3g2",
-                ".mj2",
-            }:
-                command.extend(["-movflags", "+faststart"])
-            command.append(str(temporary_output))
-            for attempt in range(STALL_RETRIES + 1):
-                try:
-                    _run_ffmpeg(
+                for index, (command, discard) in enumerate(commands):
+                    self._run_with_retry(
                         command,
                         total_duration,
-                        progress_callback,
+                        _slice_progress(progress_callback, index, len(commands)),
                         log_callback,
                         cancel_event,
                     )
-                    break
-                except _FFmpegStalled:
-                    if attempt == STALL_RETRIES:
-                        raise
-                    if log_callback is not None:
-                        log_callback("FFmpeg stopped responding; retrying once.")
+                    _raise_if_cancelled(cancel_event)
+
+            pass_dir = Path(tempfile.mkdtemp(prefix="video-merger-pass-"))
+            try:
+                encode(encoder)
+            except MergeError as exc:
+                if (
+                    not encoder.is_hardware
+                    or isinstance(exc, MergeCancelled)
+                ):
+                    raise
+                # Hardware encoders fail for reasons a probe cannot see (busy
+                # session limits, odd sizes); the CPU always works.
+                if log_callback is not None:
+                    log_callback(
+                        f"Hardware encoder {encoder.name} failed ({exc}); "
+                        "retrying on the CPU."
+                    )
+                encode(software_fallback(self.options))
             _raise_if_cancelled(cancel_event)  # never publish after a cancel
             if not temporary_output.is_file() or temporary_output.stat().st_size == 0:
                 raise MergeError("FFmpeg completed without creating a valid output file.")
@@ -405,8 +450,187 @@ class VideoMerger:
         finally:
             if filter_path is not None:
                 filter_path.unlink(missing_ok=True)
+            if pass_dir is not None:
+                shutil.rmtree(pass_dir, ignore_errors=True)
             if temporary_output is not None:
                 temporary_output.unlink(missing_ok=True)
+
+    def _run_with_retry(
+        self,
+        command: list[str],
+        total_duration: float,
+        progress_callback: ProgressCallback | None,
+        log_callback: Callable[[str], None] | None,
+        cancel_event: threading.Event | None,
+    ) -> None:
+        for attempt in range(STALL_RETRIES + 1):
+            try:
+                _run_ffmpeg(
+                    command,
+                    total_duration,
+                    progress_callback,
+                    log_callback,
+                    cancel_event,
+                )
+                return
+            except _FFmpegStalled:
+                if attempt == STALL_RETRIES:
+                    raise
+                if log_callback is not None:
+                    log_callback("FFmpeg stopped responding; retrying once.")
+
+    def _encode_commands(
+        self,
+        base: list[str],
+        choice: EncoderChoice,
+        output: Path,
+        temporary_output: Path,
+        total_duration: float,
+        include_audio: bool,
+        pass_dir: Path,
+    ) -> list[tuple[list[str], bool]]:
+        """Full FFmpeg command lines, one per pass: ``(command, is_discarded_pass)``."""
+        options = self.options
+        bitrate = options.bitrate
+        if options.target_size_mb is not None and not options.preview:
+            bitrate = format_bitrate(
+                video_bitrate_for_size(
+                    options.target_size_mb,
+                    total_duration,
+                    audio_kbps=audio_bitrate_kbps(options.preview),
+                    include_audio=include_audio,
+                )
+            )
+        two_pass = (
+            wants_two_pass(options, choice) if not options.preview else False
+        )
+        quality = quality_arguments(options, choice, bitrate=bitrate)
+        if options.threads is not None:
+            quality += ["-threads", str(options.threads)]
+        plans = pass_plans(quality, choice, two_pass, str(pass_dir / "pass"))
+        commands: list[tuple[list[str], bool]] = []
+        for plan in plans:
+            command = [*base, *plan.args]
+            if plan.number == 1:
+                # Analysis pass: nothing is kept, so skip the real audio encode.
+                if include_audio:
+                    command += ["-c:a", "pcm_s16le"]
+                command += ["-f", "null", os.devnull]
+                commands.append((command, True))
+                continue
+            if include_audio:
+                command += audio_arguments(output, options.preview)
+            if options.metadata_title is not None:
+                command += ["-metadata", f"title={options.metadata_title}"]
+            if output.suffix.lower() in {".mp4", ".m4v", ".mov", ".3gp", ".3g2", ".mj2"}:
+                command += ["-movflags", "+faststart"]
+            command += container_arguments(choice, output)
+            command.append(str(temporary_output))
+            commands.append((command, False))
+        return commands
+
+    def _graph_extras(
+        self,
+        inputs: Sequence[Path],
+        videos: Sequence[VideoInfo],
+        watermark_index: int | None,
+        include_audio: bool,
+        cancel_event: threading.Event | None,
+        log_callback: Callable[[str], None] | None,
+    ) -> GraphExtras:
+        options = self.options
+        unknown = set(options.file_captions) - set(inputs)
+        if unknown:
+            names = ", ".join(str(path) for path in sorted(unknown))
+            raise MergeError(f"Caption specified for input not provided: {names}.")
+        captions: dict[int, str] = {}
+        for index, path in enumerate(inputs):
+            text = options.file_captions.get(path)
+            if text is None and options.captions:
+                text = path.stem
+            if text is not None:
+                captions[index] = text
+        styles = []
+        if captions:
+            styles.append(options.caption_style)
+        if options.title is not None:
+            styles.append(options.title.style)
+        for style in styles:
+            if style.font_file is not None and not style.font_file.is_file():
+                raise MergeError(f"Font file does not exist: '{style.font_file}'.")
+        gains = None
+        if options.loudness_target is not None and include_audio:
+            gains = _loudness_gains(
+                inputs,
+                videos,
+                options.loudness_target,
+                options.ffmpeg,
+                cancel_event,
+                log_callback,
+            )
+        return GraphExtras(
+            transition=options.transition,
+            audio_crossfade=options.audio_crossfade,
+            captions=captions,
+            caption_style=options.caption_style,
+            title=options.title,
+            watermark=options.watermark,
+            watermark_index=watermark_index,
+            audio_gains=gains,
+            ducking=options.ducking,
+            loudness_limiter=gains is not None,
+        )
+
+
+MAX_LOUDNESS_GAIN_DB = 30.0
+
+
+def _loudness_gains(
+    inputs: Sequence[Path],
+    videos: Sequence[VideoInfo],
+    target: float,
+    ffmpeg: str,
+    cancel_event: threading.Event | None,
+    log_callback: Callable[[str], None] | None,
+) -> list[float]:
+    """Static gain (dB) that brings each input's audio to ``target`` LUFS."""
+    unique = list(dict.fromkeys(path for path, video in zip(inputs, videos) if video.has_audio))
+
+    def measure(path: Path) -> float | None:
+        _raise_if_cancelled(cancel_event)
+        return measure_loudness(path, ffmpeg)
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, min(4, len(unique)))) as pool:
+            measured = dict(zip(unique, pool.map(measure, unique)))
+    except MediaError as exc:
+        raise MergeError(str(exc)) from exc
+    gains = []
+    for path in inputs:
+        loudness = measured.get(path)
+        if loudness is None:
+            gains.append(0.0)
+            continue
+        gain = max(-MAX_LOUDNESS_GAIN_DB, min(MAX_LOUDNESS_GAIN_DB, target - loudness))
+        gains.append(gain)
+        if log_callback is not None:
+            log_callback(f"Loudness {path.name}: {loudness:.1f} LUFS, gain {gain:+.1f} dB")
+    return gains
+
+
+def _slice_progress(
+    callback: ProgressCallback | None,
+    index: int,
+    count: int,
+) -> ProgressCallback | None:
+    """Report one pass of ``count`` as its share of a single 0..total range."""
+    if callback is None or count == 1:
+        return callback
+
+    def report(current: float, total: float, speed: str) -> None:
+        callback((index * total + current) / count, total, speed)
+
+    return report
 
 
 PREVIEW_LONG_SIDE = 480
@@ -448,16 +672,11 @@ def _filter_script_option(ffmpeg: str) -> tuple[str, ...]:
     spelling as an unrecognized option, a new one tries to read the file.
     """
     try:
-        result = subprocess.run(
+        result = run_ffmpeg(
             [ffmpeg, "-hide_banner", "-/filter_complex", os.devnull, "-f", "null", "-"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            errors="replace",
             timeout=30,
-            creationflags=NO_WINDOW,
         )
-    except (OSError, subprocess.SubprocessError):
+    except MediaError:
         return ("-filter_complex_script",)
     if "unrecognized option" in result.stderr.lower():
         return ("-filter_complex_script",)
@@ -512,17 +731,7 @@ def _run_ffmpeg(
 ) -> None:
     _raise_if_cancelled(cancel_event)
     try:
-        process = subprocess.Popen(
-            [*command, "-progress", "pipe:1", "-nostats"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=NO_WINDOW,
-        )
+        process = start_ffmpeg([*command, "-progress", "pipe:1", "-nostats"])
     except OSError as exc:
         raise MergeError(f"Could not start FFmpeg: {exc}") from exc
 

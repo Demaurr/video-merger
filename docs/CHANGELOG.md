@@ -2,6 +2,52 @@
 
 All notable changes to Video Merger are listed here, newest first.
 
+## [0.4.0] - 2026-11-24
+
+### Added
+- **Codecs and hardware encoding** (`--codec h264|h265|av1|vp9`,
+  `--hw auto|nvenc|qsv|amf|videotoolbox`). Hardware encoders are found by
+  trying each one on a real frame, not just by reading the build's encoder
+  list; if none works, or one fails mid-render, the CPU takes over and the log
+  says so. Each codec has its own CRF default (h264 20, h265 24, av1 30,
+  vp9 31). `.webm` gets Opus audio and H.265 in MP4 is tagged `hvc1`.
+- **Target file size and two-pass** (`--target-size 25MB`, `--two-pass`,
+  `--crf`, `--threads`). A size target computes the video bit rate from the
+  output length and uses two-pass where the encoder supports it.
+- **Batch queue**: `video_merger.BatchQueue` / `run_batch` (library) and
+  `--batch FILE` with `--batch-workers`, `--batch-retries`, `--stop-on-error`
+  and `--batch-report` (CLI). Jobs run in order or in parallel, can be
+  reordered, cancelled, paused and retried, and parallel jobs split the CPU
+  between them. A batch file is either a `.json` manifest or one command line
+  per line; every job is validated before anything starts.
+- **Transitions** (`--transition crossfade|dip-to-black|dip-to-white|wipe-left|
+  wipe-right|slide-left|slide-right`, `--transition-duration`) with matching
+  audio cross-fades. Blends shrink automatically around short sections.
+- **Text**: `--title`, `--captions` (file names), `--caption VIDEO=TEXT`, with
+  font, size, colour, position and an optional box. Works in all three layouts.
+- **Logo**: `--watermark IMAGE` with corner, size, opacity and margin.
+- **Sound**: `--normalize [LUFS]` (EBU R128, measured per clip in parallel and
+  applied as a static gain with a limiter), `--duck` (lower the soundtrack
+  under clip audio) and `--audio-crossfade` (click-free cuts).
+- **`--progress-json`**: one JSON object per line on stdout for scripts and
+  front ends, documented in `video_merger/events.py` (`JsonEvents` is reusable
+  from Python).
+- **Library tools**: `trim_section` (fast or frame-exact), `extract_frame` /
+  `save_frame` (PNG) and `gif_to_mp4`, so applications need not run FFmpeg
+  themselves.
+- **Desktop app**: an *Effects* tab, plain-language *Format and size* controls
+  (with email / chat / share size presets and a graphics-card check), sound
+  polish options, a per-video caption box, and a **render queue** window.
+  Everything is saved in profiles and exported to CLI profiles.
+
+### Changed
+- All FFmpeg and ffprobe processes now start through one helper,
+  `video_merger.process` (`run_ffmpeg`, `run_ffprobe`, `start_ffmpeg`), which
+  owns the no-console-window flag, stdin handling, UTF-8 decoding and
+  timeouts. The desktop app's thumbnail code uses `extract_frame` instead of
+  running FFmpeg itself. A test fails if any other module starts a process.
+- `--info` lists the optional features that are in use.
+
 ## [0.3.1] - 2026-11-16
 
 ### Fixed

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -71,6 +72,7 @@ from video_merger.gui.job import (
     resolution_for,
 )
 from video_merger.gui.player import PlayerPane
+from video_merger.gui.queue_dialog import QueueDialog
 from video_merger.gui.preview import PreviewDialog
 from video_merger.gui.widgets import (
     VIDEO_EXTENSIONS,
@@ -89,11 +91,13 @@ from video_merger.gui.widgets import (
     series_color,
 )
 from video_merger.gui.workers import (
+    HardwareWorker,
     InspectWorker,
     ProbeTask,
     RenderWorker,
     new_task_signals,
 )
+from video_merger.batch import BatchJob
 from video_merger.media import VideoInfo
 from video_merger.models import ENCODING_PRESETS, MergeError, Segment
 from video_merger.scheduler import validate_schedule
@@ -109,6 +113,48 @@ COLOR_LABELS = {
     "hue": ("Hue", -180.0, 180.0, 1.0, 0.0),
 }
 RANGE_PATTERN = re.compile(r"\s*([^:]+)\s*:\s*([^:]+)\s*")
+
+CODEC_CHOICES = [
+    ("H.264 — plays everywhere (recommended)", "h264"),
+    ("H.265 / HEVC — smaller files", "h265"),
+    ("AV1 — smallest files, slow to make", "av1"),
+    ("VP9 — for the web (.webm)", "vp9"),
+]
+HARDWARE_CHOICES = [
+    ("Off — use the processor only", "none"),
+    ("Automatic — use my graphics card if it can", "auto"),
+    ("NVIDIA (NVENC)", "nvenc"),
+    ("Intel (Quick Sync)", "qsv"),
+    ("AMD (AMF)", "amf"),
+    ("Apple (VideoToolbox)", "videotoolbox"),
+]
+SIZE_GOAL_CHOICES = [
+    ("Balanced (recommended)", "balanced"),
+    ("Best quality — bigger file", "best"),
+    ("Smaller file — a little softer", "small"),
+    ("Fit within a size limit…", "target"),
+]
+SIZE_PRESETS = (("Email · 10 MB", 10), ("Chat · 25 MB", 25), ("Share · 50 MB", 50))
+TRANSITION_CHOICES = [
+    ("None — plain cuts", ""),
+    ("Crossfade", "crossfade"),
+    ("Dip to black", "dip-to-black"),
+    ("Dip to white", "dip-to-white"),
+    ("Wipe to the left", "wipe-left"),
+    ("Wipe to the right", "wipe-right"),
+    ("Slide to the left", "slide-left"),
+    ("Slide to the right", "slide-right"),
+]
+TEXT_POSITION_CHOICES = [
+    ("Top left", "top-left"), ("Top", "top"), ("Top right", "top-right"), ("Centre", "center"),
+    ("Bottom left", "bottom-left"), ("Bottom", "bottom"), ("Bottom right", "bottom-right"),
+]
+LOGO_POSITION_CHOICES = [
+    ("Top left", "top-left"), ("Top right", "top-right"),
+    ("Bottom left", "bottom-left"), ("Bottom right", "bottom-right"), ("Centre", "center"),
+]
+DUCK_CHOICES = [("Gentle", "gentle"), ("Normal", "normal"), ("Strong", "strong")]
+TWO_PASS_CHOICES = [("Automatic", "auto"), ("Always", "on"), ("Never", "off")]
 
 
 def _form() -> QFormLayout:
@@ -186,6 +232,8 @@ class MainWindow(QMainWindow):
         self._render_is_preview = False
         self._preview_dir: tempfile.TemporaryDirectory | None = None
         self._inspect: InspectWorker | None = None
+        self._queue_dialog: QueueDialog | None = None
+        self._hardware_worker: HardwareWorker | None = None
         self._pool = QThreadPool.globalInstance()
         self._signals = new_task_signals()
         self._signals.probed.connect(self._on_probed)
@@ -217,6 +265,9 @@ class MainWindow(QMainWindow):
             ("Save profile…", QKeySequence.Save, self._save_profile),
             ("Import CLI profile…", None, self._import_cli_profile),
             ("Export as CLI profile…", None, self._export_cli_profile),
+            (None, None, None),
+            ("Add to render queue", "Ctrl+Shift+Return", self._add_to_queue),
+            ("Show render queue…", "Ctrl+Shift+Q", self._show_queue),
             (None, None, None),
             ("Reset everything", None, self._reset),
             ("Quit", QKeySequence.Quit, self.close),
@@ -521,6 +572,7 @@ class MainWindow(QMainWindow):
         tabs.addTab(_scroll(self._tab_clip()), "Clip")
         tabs.addTab(_scroll(self._tab_audio()), "Audio")
         tabs.addTab(_scroll(self._tab_look()), "Look")
+        tabs.addTab(_scroll(self._tab_effects()), "Effects")
         tabs.addTab(_scroll(self._tab_output()), "Output")
         self.tabs = tabs
         panel = _panel(tabs)
@@ -791,6 +843,20 @@ class MainWindow(QMainWindow):
             "weight": self._clip_row("Weight", self.clip_weight),
             "cell": self._clip_row("Grid cell", cell),
         }
+        self.clip_caption = QLineEdit()
+        self.clip_caption.setPlaceholderText("Uses the file name when captions are on")
+        self.clip_caption.setToolTip("Text shown over this video's sections. Needs "
+                                     "“Captions” or any text here to appear; see the Effects tab.")
+
+        def caption_changed(text: str) -> None:
+            if self._loading or self.selected is None:
+                return
+            self.file_settings[str(self.selected)]["caption"] = text.strip()
+            self._schedule_refresh()
+
+        self.clip_caption.textChanged.connect(caption_changed)
+        self._clip_setters["caption"] = self.clip_caption.setText
+        self._clip_row("Caption", self.clip_caption)
         cl.addLayout(self.clip_form)
 
         self.trim_section = QWidget()
@@ -882,6 +948,33 @@ class MainWindow(QMainWindow):
         bform.addRow("Fade out", self.num("audio_fade_out", 0, 120, 0.5, 2, " s"))
         self.audio_bg.body_layout.addLayout(bform)
         al.addWidget(self.audio_bg)
+        al.addWidget(heading("Sound polish"))
+        self.normalize_check = self.check("normalize", "Even out the loudness of all clips")
+        self.normalize_check.setToolTip(
+            "Quiet clips are raised and loud ones lowered so the volume never jumps at a cut.")
+        al.addWidget(self.normalize_check)
+        loud = Collapsible("Loudness target")
+        lform = _form()
+        lform.addRow("Target", self.num("loudness_target", -70, -5, 1, 1, " LUFS"))
+        loud.body_layout.addLayout(lform)
+        loud.body_layout.addWidget(hint("−16 suits online video and phones; −23 is the broadcast standard."))
+        al.addWidget(loud)
+        self.smooth_check = self.check("smooth_cuts", "Smooth the cuts (removes clicks)")
+        self.smooth_check.setToolTip("A very short fade at every cut stops audible pops. "
+                                     "Transitions already do this, so it is off when one is chosen.")
+        al.addWidget(self.smooth_check)
+        self.duck_check = self.check("duck", "Lower the music while the clips are loud")
+        self.duck_check.setToolTip("Keeps speech and clip sound clear on top of a music track.")
+        self.duck_level = self.combo("duck_level", DUCK_CHOICES)
+        self.duck_form = _form()
+        self.duck_form.addRow("Lowering", self.duck_level)
+        self.duck_hint = hint("Needs a music file or another video's audio as the source above.")
+        al.addWidget(self.duck_check)
+        duck_holder = QWidget()
+        duck_holder.setLayout(self.duck_form)
+        al.addWidget(duck_holder)
+        al.addWidget(self.duck_hint)
+        self.duck_widgets = (self.duck_check, duck_holder)
         layout.addWidget(self.audio_panel)
         layout.addStretch(1)
         return page
@@ -932,20 +1025,140 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return page
 
+    def _tab_effects(self) -> QWidget:
+        page, layout = _page()
+        layout.addWidget(heading("Transitions"))
+        self.transition_box = QWidget()
+        tl = QVBoxLayout(self.transition_box)
+        tl.setContentsMargins(0, 0, 0, 0)
+        form = _form()
+        form.addRow("Between clips", self.combo("transition", TRANSITION_CHOICES))
+        self.transition_length = self.num("transition_duration", 0.1, 5, 0.1, 2, " s")
+        form.addRow("Length", self.transition_length)
+        tl.addLayout(form)
+        self.transition_note = hint("Transitions blend one section into the next, so the finished "
+                                    "video is a little shorter. They apply to interleave and cut "
+                                    "list modes, not split-screen or picture-in-picture.")
+        tl.addWidget(self.transition_note)
+        layout.addWidget(self.transition_box)
+
+        layout.addWidget(heading("Title"))
+        form = _form()
+        form.addRow("Text", self.line("title", "Shown at the start"))
+        layout.addLayout(form)
+        self.title_options = QWidget()
+        tform = _form()
+        self.title_options.setLayout(tform)
+        tform.addRow("Show for", self.num("title_duration", 0.5, 60, 0.5, 1, " s"))
+        tform.addRow("Position", self.combo("title_position", TEXT_POSITION_CHOICES))
+        tform.addRow("Size", self.num("title_size", 8, 400, 2, 0))
+        layout.addWidget(self.title_options)
+
+        layout.addWidget(heading("Captions"))
+        layout.addWidget(self.check("captions", "Label each section with its file name"))
+        layout.addWidget(hint("Want different wording? Select a video and use its Caption "
+                              "box on the Clip tab."))
+        form = _form()
+        form.addRow("Position", self.combo("caption_position", TEXT_POSITION_CHOICES))
+        form.addRow("Size", self.num("caption_size", 8, 400, 2, 0))
+        layout.addLayout(form)
+
+        style = Collapsible("Text style (title and captions)")
+        sform = _form()
+        colour = QWidget()
+        crow = QHBoxLayout(colour)
+        crow.setContentsMargins(0, 0, 0, 0)
+        crow.addWidget(self.line("text_color", "white or #ffcc00"), 1)
+        pick = QPushButton("Pick…")
+        pick.clicked.connect(self._pick_text_color)
+        crow.addWidget(pick)
+        sform.addRow("Colour", colour)
+        sform.addRow("", self.check("text_box", "Dark box behind the text (easier to read)"))
+        sform.addRow("Font file", self.path_field(
+            "font", "Choose a font", "Fonts (*.ttf *.otf *.ttc);;All files (*.*)",
+            placeholder="Automatic"))
+        style.body_layout.addLayout(sform)
+        layout.addWidget(style)
+
+        layout.addWidget(heading("Logo"))
+        form = _form()
+        form.addRow("Image", self.path_field(
+            "watermark", "Choose a logo", "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All files (*.*)",
+            placeholder="Optional — a PNG with a transparent background works best"))
+        layout.addLayout(form)
+        self.watermark_options = QWidget()
+        wform = _form()
+        self.watermark_options.setLayout(wform)
+        wform.addRow("Corner", self.combo("watermark_position", LOGO_POSITION_CHOICES))
+        wform.addRow("Size", self.slider("watermark_size", 3, 60, 1, 0, 15, " %"))
+        wform.addRow("Opacity", self.slider("watermark_opacity", 5, 100, 5, 0, 100, " %"))
+        wform.addRow("Edge gap", self.num("watermark_margin", 0, 400, 2, 0, " px"))
+        layout.addWidget(self.watermark_options)
+        layout.addStretch(1)
+        return page
+
     def _tab_output(self) -> QWidget:
         page, layout = _page()
         form = _form()
         form.addRow("Save as", self.path_field(
-            "output", "Save merged video", "MP4 video (*.mp4);;MKV (*.mkv);;MOV (*.mov);;All files (*.*)",
+            "output", "Save merged video", "MP4 video (*.mp4);;MKV (*.mkv);;MOV (*.mov);;WebM (*.webm);;All files (*.*)",
             save=True, placeholder="merged.mp4"))
         layout.addLayout(form)
         layout.addWidget(self.check("overwrite", "Replace the file if it already exists"))
-        adv = Collapsible("Encoding")
+        layout.addWidget(heading("Format and size"))
+        eform = _form()
+        eform.addRow("Video format", self.combo("codec", CODEC_CHOICES))
+        self.codec_note = QLabel("")
+        self.codec_note.setObjectName("error")
+        self.codec_note.setWordWrap(True)
+        self.codec_note.setVisible(False)
+        eform.addRow("", self.codec_note)
+        eform.addRow("File size", self.combo("size_goal", SIZE_GOAL_CHOICES))
+        self.target_size_row = QWidget()
+        trow = QVBoxLayout(self.target_size_row)
+        trow.setContentsMargins(0, 0, 0, 0)
+        trow.setSpacing(6)
+        limit = QHBoxLayout()
+        limit.addWidget(QLabel("No bigger than"))
+        limit.addWidget(self.line("target_size", "e.g. 25"), 1)
+        limit.addWidget(QLabel("MB"))
+        trow.addLayout(limit)
+        presets = QHBoxLayout()
+        for label, megabytes in SIZE_PRESETS:
+            button = QPushButton(label)
+            button.setObjectName("flat")
+            button.clicked.connect(lambda _checked=False, mb=megabytes: self._use_size_preset(mb))
+            presets.addWidget(button)
+        presets.addStretch(1)
+        trow.addLayout(presets)
+        trow.addWidget(hint("The video is encoded to land just under this size. Very long or "
+                            "very detailed videos may look softer to fit."))
+        eform.addRow("", self.target_size_row)
+        layout.addLayout(eform)
+        layout.addWidget(heading("Speed"))
+        hform = _form()
+        hform.addRow("Graphics card", self.combo("hw_accel", HARDWARE_CHOICES))
+        layout.addLayout(hform)
+        detect = QHBoxLayout()
+        self.detect_button = QPushButton("Check what my computer supports")
+        self.detect_button.clicked.connect(self._detect_hardware)
+        detect.addWidget(self.detect_button)
+        detect.addStretch(1)
+        layout.addLayout(detect)
+        self.hardware_label = hint("A graphics card can make rendering much faster. If it "
+                                   "can't be used, the processor takes over automatically.")
+        layout.addWidget(self.hardware_label)
+        adv = Collapsible("Fine-tune (advanced)")
         aform = _form()
         aform.addRow("Speed preset", self.combo("encoder_preset", [("Automatic", ""), *[(p, p) for p in ENCODING_PRESETS]]))
+        aform.addRow("Quality number (CRF)", self.line("crf", "Automatic (lower = better)"))
         aform.addRow("Video bitrate", self.line("bitrate", "Automatic (e.g. 5M)"))
+        aform.addRow("Two-pass", self.combo("two_pass", TWO_PASS_CHOICES))
+        aform.addRow("CPU threads", self.line("threads", "Automatic"))
         aform.addRow("Title tag", self.line("metadata_title", "Optional"))
         adv.body_layout.addLayout(aform)
+        adv.body_layout.addWidget(hint("A bitrate or size limit replaces the quality number. "
+                                       "Two-pass improves how closely a size or bitrate is met."))
         layout.addWidget(adv)
         tools = Collapsible("Plans, logs and tools")
         tform = _form()
@@ -959,6 +1172,121 @@ class MainWindow(QMainWindow):
         layout.addWidget(tools)
         layout.addStretch(1)
         return page
+
+    # ------------------------------------------------ polish helpers
+    def _sync_polish(self) -> None:
+        """Enable, hide or explain controls according to the current choices."""
+        blendable = self.mode in ("interleave", "cuts")
+        has_transition = bool(self.state["transition"]) and blendable
+        self.transition_box.setEnabled(blendable)
+        self.transition_length.setEnabled(has_transition)
+        self.transition_note.setVisible(True)
+        muted = bool(self.state["no_audio"])
+        self.smooth_check.setEnabled(blendable and not has_transition and not muted)
+        self.normalize_check.setEnabled(not muted)
+        music = self.audio_source.currentData() != "clips"
+        for widget in self.duck_widgets:
+            widget.setVisible(music)
+        self.duck_hint.setVisible(not music)
+        self.duck_level.setEnabled(bool(self.state["duck"]))
+        self.target_size_row.setVisible(self.state["size_goal"] == "target")
+        self.title_options.setEnabled(bool(self.state["title"]))
+        self.watermark_options.setEnabled(bool(self.state["watermark"]))
+        output = str(self.state["output"]).lower()
+        note = ""
+        if output.endswith(".webm") and self.state["codec"] not in ("vp9", "av1"):
+            note = "A .webm file needs the VP9 or AV1 format. Pick one, or save as .mp4."
+        elif self.state["codec"] == "vp9" and output.endswith((".avi", ".flv", ".wmv")):
+            note = "This file type can't hold VP9. Save as .webm, .mp4 or .mkv."
+        self.codec_note.setText(note)
+        self.codec_note.setVisible(bool(note))
+
+    def _use_size_preset(self, megabytes: int) -> None:
+        self.state["size_goal"] = "target"
+        self.state["target_size"] = str(megabytes)
+        self._quiet(lambda: (self._quiet_set("size_goal", "target"),
+                             self._quiet_set("target_size", str(megabytes))))
+        self._schedule_refresh()
+
+    def _pick_text_color(self) -> None:
+        current = QColor(self.state["text_color"]) if QColor.isValidColorName(
+            str(self.state["text_color"])) else QColor("white")
+        chosen = QColorDialog.getColor(current, self, "Text colour")
+        if chosen.isValid():
+            self.state["text_color"] = chosen.name()
+            self._quiet(lambda: self._quiet_set("text_color", chosen.name()))
+            self._schedule_refresh()
+
+    def _detect_hardware(self) -> None:
+        self.detect_button.setEnabled(False)
+        self.hardware_label.setText("Checking…")
+        worker = HardwareWorker(str(self.state["ffmpeg"]), self)
+        worker.found.connect(self._hardware_found)
+        worker.finished.connect(worker.deleteLater)
+        self._hardware_worker = worker
+        worker.start()
+
+    def _hardware_found(self, found: dict) -> None:
+        self.detect_button.setEnabled(True)
+        if not found:
+            self.hardware_label.setText(
+                "No graphics-card video encoder works on this computer, so the processor "
+                "will be used. Nothing is wrong — it is just slower.")
+            return
+        names = {"nvenc": "NVIDIA", "qsv": "Intel", "amf": "AMD", "videotoolbox": "Apple"}
+        parts = [f"{names.get(family.value, family.value)}: "
+                 + ", ".join(codec.value.upper().replace("H265", "H.265").replace("H264", "H.264")
+                             for codec in codecs)
+                 for family, codecs in found.items()]
+        self.hardware_label.setText("Works here — " + " · ".join(parts)
+                                    + ". Choose “Automatic” to use it.")
+
+    # ------------------------------------------------------- queue
+    def _queue(self) -> QueueDialog:
+        if self._queue_dialog is None:
+            self._queue_dialog = QueueDialog(self)
+            self._queue_dialog.jobs_changed.connect(self._queue_changed)
+        return self._queue_dialog
+
+    def _queue_changed(self, waiting: int) -> None:
+        self.queue_button.setText(f"Queue ({waiting})" if waiting else "Queue")
+
+    def _show_queue(self) -> None:
+        dialog = self._queue()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _add_to_queue(self) -> None:
+        job = self._checked_job()
+        if job is None:
+            return
+        if job.actual_output.exists() and not job.options.overwrite:
+            answer = QMessageBox.question(
+                self, "File exists", f"“{job.actual_output.name}” already exists. Replace it when this job runs?")
+            if answer != QMessageBox.Yes:
+                return
+            job = self._checked_job({"overwrite": True})
+            if job is None:
+                return
+        schedule = job.schedule
+        if job.mode == "interleave":
+            self._refresh_timer.stop()
+            self._refresh()
+            schedule = self.schedule or None
+        options = job.options
+        if schedule is not None and options.input_order is not None:
+            options = replace(options, input_order=None)
+        queued = BatchJob(list(job.inputs), job.output, options,
+                          schedule=schedule, export_plan=job.export_plan)
+        try:
+            self._queue().add_job(queued)
+        except MergeError as exc:
+            QMessageBox.warning(self, "Can't queue this yet", str(exc)
+                                + "\n\nChoose a different file name under Output → Save as.")
+            return
+        self.status.setText(f"Added “{queued.name}” to the queue — open the queue to start it")
+        self._log(f"Queued {queued.name}")
 
     def _build_footer(self) -> QFrame:
         footer = QFrame()
@@ -980,6 +1308,14 @@ class MainWindow(QMainWindow):
         self.details_button.setObjectName("flat")
         self.details_button.setToolTip("Show exactly what will be rendered, without rendering")
         self.details_button.clicked.connect(self._show_details)
+        self.add_queue_button = QPushButton("Add to queue")
+        self.add_queue_button.setToolTip(
+            "Line this render up to run later with others (Ctrl+Shift+Enter)")
+        self.add_queue_button.clicked.connect(self._add_to_queue)
+        self.queue_button = QPushButton("Queue")
+        self.queue_button.setObjectName("flat")
+        self.queue_button.setToolTip("Open the render queue (Ctrl+Shift+Q)")
+        self.queue_button.clicked.connect(self._show_queue)
         self.preview_button = QPushButton("Preview")
         self.preview_button.setToolTip(
             "Render a quick draft and watch it before saving anything (Ctrl+P)")
@@ -991,6 +1327,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self.status, 1)
         row.addWidget(self.progress)
         row.addWidget(self.details_button)
+        row.addWidget(self.queue_button)
+        row.addWidget(self.add_queue_button)
         row.addWidget(self.preview_button)
         row.addWidget(self.render_button)
         return footer
@@ -1796,6 +2134,7 @@ class MainWindow(QMainWindow):
         self._sync_clip_visibility(mode)
         self._sync_choices()
         self._sync_audio_visibility()
+        self._sync_polish()
         self.res_custom.setVisible(self.res_preset.currentText() == "Custom")
         self.res_custom_label.setVisible(self.res_preset.currentText() == "Custom")
         self.layout_preview.thumbs = {i: self.thumbs[p] for i, p in enumerate(self.inputs) if p in self.thumbs}
@@ -2322,6 +2661,15 @@ class MainWindow(QMainWindow):
         self._apply_responsive()
 
     def closeEvent(self, event) -> None:
+        if self._queue_dialog is not None:
+            if self._queue_dialog.is_busy():
+                answer = QMessageBox.question(
+                    self, "Queue running", "Stop the queued renders and quit?")
+                if answer != QMessageBox.Yes:
+                    event.ignore()
+                    return
+            self._queue_dialog.shutdown()
+            self._queue_dialog.close()
         if self._render is not None:
             answer = QMessageBox.question(
                 self, "Render in progress", "Cancel the render and quit?")

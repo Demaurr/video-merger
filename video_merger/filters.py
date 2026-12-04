@@ -1,23 +1,290 @@
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Mapping, Sequence
 
 from video_merger.media import VideoInfo
 from video_merger.models import (
     AudioMode,
     ColorAdjustment,
+    Ducking,
     FitMode,
     MergeError,
     MergeOptions,
     Segment,
+    TextStyle,
+    TitleCard,
+    Transition,
+    TransitionKind,
+    Watermark,
 )
 
-__all__ = ["_filter_graph"]
+__all__ = ["GraphExtras", "_filter_graph", "transition_durations", "transitioned_duration"]
+
+_XFADE_NAMES = {
+    TransitionKind.CROSSFADE: "fade",
+    TransitionKind.DIP_TO_BLACK: "fadeblack",
+    TransitionKind.DIP_TO_WHITE: "fadewhite",
+    TransitionKind.WIPE_LEFT: "wipeleft",
+    TransitionKind.WIPE_RIGHT: "wiperight",
+    TransitionKind.SLIDE_LEFT: "slideleft",
+    TransitionKind.SLIDE_RIGHT: "slideright",
+}
+_MIN_TRANSITION = 0.005
+_FONT_CANDIDATES = (
+    "C:/Windows/Fonts/arial.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/Library/Fonts/Arial.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+)
+
+
+@dataclass(frozen=True)
+class GraphExtras:
+    """Optional finishing touches layered onto any of the three layouts."""
+
+    transition: Transition | None = None
+    audio_crossfade: float = 0.0
+    captions: Mapping[int, str] = field(default_factory=dict)  # input index -> text
+    caption_style: TextStyle = field(default_factory=TextStyle)
+    title: TitleCard | None = None
+    watermark: Watermark | None = None
+    watermark_index: int | None = None
+    audio_gains: Sequence[float] | None = None  # dB per input
+    ducking: Ducking | None = None
+    loudness_limiter: bool = False
 
 
 def _timestamp(value: float) -> str:
     return f"{value:.9f}"
+
+
+def transition_durations(
+    segments: Sequence[Segment],
+    transition: Transition | None,
+) -> list[float]:
+    """Length of the blend at each boundary between consecutive sections.
+
+    A section cannot give more than half of itself to either neighbour, or the
+    two blends touching it would overlap, so short sections get shorter blends.
+    """
+    if transition is None or len(segments) < 2:
+        return []
+    lengths = [segment.output_duration for segment in segments]
+    return [
+        max(
+            _MIN_TRANSITION,
+            min(transition.duration, lengths[index] / 2, lengths[index + 1] / 2),
+        )
+        for index in range(len(segments) - 1)
+    ]
+
+
+def transitioned_duration(
+    segments: Sequence[Segment],
+    transition: Transition | None,
+) -> float:
+    """Total output length once boundaries overlap by their blend length."""
+    return sum(segment.output_duration for segment in segments) - sum(
+        transition_durations(segments, transition)
+    )
+
+
+def _escape_filter_value(value: str) -> str:
+    """Escape for an FFmpeg filter option, then for the filtergraph around it."""
+    option = value.replace("\\", "\\\\").replace("'", "\\'").replace(":", "\\:")
+    result = []
+    for char in option:
+        if char in "\\'[],;":
+            result.append("\\")
+        result.append(char)
+    return "".join(result)
+
+
+def default_font() -> str | None:
+    for candidate in _FONT_CANDIDATES:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _drawtext(
+    text: str,
+    style: TextStyle,
+    *,
+    enable: str | None = None,
+) -> str:
+    margin = style.margin
+    horizontal = {"left": f"{margin}", "": "(w-text_w)/2", "right": f"w-text_w-{margin}"}
+    vertical = {"top": f"{margin}", "center": "(h-text_h)/2", "bottom": f"h-text_h-{margin}"}
+    parts = style.position.split("-")
+    if style.position == "center":
+        v, h = "center", ""
+    elif len(parts) == 1:  # "top" or "bottom"
+        v, h = parts[0], ""
+    else:
+        v, h = parts
+    font = style.font_file or default_font()
+    options = [
+        f"text={_escape_filter_value(text)}",
+        "expansion=none",
+        f"fontsize={style.font_size}",
+        f"fontcolor={_escape_filter_value(style.color)}",
+        f"x={_escape_filter_value(horizontal[h])}",
+        f"y={_escape_filter_value(vertical[v])}",
+    ]
+    if font is not None:
+        options.append(f"fontfile={_escape_filter_value(Path(font).as_posix())}")
+    if style.box:
+        options += [
+            "box=1",
+            f"boxcolor={_escape_filter_value(style.box_color)}",
+            "boxborderw=8",
+        ]
+    if enable is not None:
+        options.append(f"enable='{enable}'")
+    return "drawtext=" + ":".join(options)
+
+
+def _caption_filter(extras: GraphExtras, input_index: int) -> str:
+    text = extras.captions.get(input_index)
+    if text is None:
+        return ""
+    return _drawtext(text, extras.caption_style) + ","
+
+
+def _gain_filter(extras: GraphExtras, input_index: int) -> str:
+    if not extras.audio_gains:
+        return ""
+    gain = extras.audio_gains[input_index]
+    return f"volume={gain:.4f}dB," if abs(gain) > 0.005 else ""
+
+
+def _video_overlays(
+    video_label: str,
+    extras: GraphExtras,
+    width: int,
+    height: int,
+) -> tuple[list[str], str]:
+    """Title card and watermark, applied to the composed picture."""
+    filters: list[str] = []
+    if extras.title is not None:
+        title = extras.title
+        filters.append(
+            f"[{video_label}]"
+            + _drawtext(
+                title.text,
+                title.style,
+                enable=f"between(t,0,{_timestamp(title.duration)})",
+            )
+            + "[titled]"
+        )
+        video_label = "titled"
+    mark = extras.watermark
+    if mark is not None and extras.watermark_index is not None:
+        mark_width = max(2, int(width * mark.width) // 2 * 2)
+        margin = mark.margin
+        x, y = {
+            "top-left": (f"{margin}", f"{margin}"),
+            "top-right": (f"W-w-{margin}", f"{margin}"),
+            "bottom-left": (f"{margin}", f"H-h-{margin}"),
+            "bottom-right": (f"W-w-{margin}", f"H-h-{margin}"),
+            "center": ("(W-w)/2", "(H-h)/2"),
+        }[mark.position]
+        filters.append(
+            f"[{extras.watermark_index}:v:0]scale={mark_width}:-2,format=rgba,"
+            f"colorchannelmixer=aa={mark.opacity:.12g}[wmark]"
+        )
+        filters.append(
+            f"[{video_label}][wmark]overlay=x={x}:y={y}:format=auto,"
+            "format=yuv420p[watermarked]"
+        )
+        video_label = "watermarked"
+    return filters, video_label
+
+
+def _mix_filters(audio_mode: AudioMode, ducking: Ducking | None) -> list[str]:
+    """Combine the clips' audio (``basea``) with the soundtrack (``track``)."""
+    if audio_mode is not AudioMode.MIX:
+        return ["[basea]anullsink", "[track]anull[mixeda]"]
+    if ducking is None:
+        return [
+            "[basea][track]amix=inputs=2:duration=first:dropout_transition=0[mixeda]"
+        ]
+    return [
+        "[basea]asplit=2[basekey][basemix]",
+        f"[track][basekey]sidechaincompress=threshold={ducking.threshold:.6g}:"
+        f"ratio={ducking.ratio:.6g}:attack={ducking.attack_ms:.6g}:"
+        f"release={ducking.release_ms:.6g}[ducked]",
+        "[basemix][ducked]amix=inputs=2:duration=first:dropout_transition=0[mixeda]",
+    ]
+
+
+def _boundary_fades(
+    index: int,
+    segments: Sequence[Segment],
+    fade: float,
+) -> list[str]:
+    """Short fades on the edges a section shares with a neighbour (click removal)."""
+    if fade <= 0 or len(segments) < 2:
+        return []
+    length = segments[index].output_duration
+    size = min(fade, length / 2)
+    filters = []
+    if index > 0:
+        filters.append(f"afade=t=in:st=0:d={_timestamp(size)}")
+    if index < len(segments) - 1:
+        filters.append(
+            f"afade=t=out:st={_timestamp(max(0.0, length - size))}:d={_timestamp(size)}"
+        )
+    return filters
+
+
+def _transition_chain(
+    segments: Sequence[Segment],
+    transition: Transition,
+    include_audio: bool,
+) -> list[str]:
+    """Join ``v0..vN`` (and ``a0..aN``) with overlapping blends."""
+    name = _XFADE_NAMES[transition.kind]
+    durations = transition_durations(segments, transition)
+    filters: list[str] = []
+    video, audio = "v0", "a0"
+    length = segments[0].output_duration
+    for index in range(1, len(segments)):
+        blend = durations[index - 1]
+        offset = max(0.0, length - blend)
+        out_video = f"xv{index}"
+        filters.append(
+            f"[{video}][v{index}]xfade=transition={name}:"
+            f"duration={_timestamp(blend)}:offset={_timestamp(offset)}[{out_video}]"
+        )
+        video = out_video
+        if include_audio:
+            out_audio = f"xa{index}"
+            filters.append(
+                f"[{audio}][a{index}]acrossfade=d={_timestamp(blend)}:"
+                f"c1=tri:c2=tri[{out_audio}]"
+            )
+            audio = out_audio
+        length = offset + segments[index].output_duration
+    filters.append(f"[{video}]null[joinedv]")
+    if include_audio:
+        filters.append(f"[{audio}]anull[basea]")
+    return filters
+
+
+def _final_audio(audio_label: str, extras: GraphExtras) -> str:
+    if extras.loudness_limiter:
+        # Raised quiet clips can overshoot; a limiter keeps them from clipping.
+        return f"[{audio_label}]alimiter=limit=0.97[outa]"
+    return f"[{audio_label}]anull[outa]"
 
 
 def _atempo_filters(speed: float) -> str:
@@ -80,7 +347,9 @@ def _filter_graph(
     pip_border_color: str | None = None,
     pip_border_width: int | None = None,
     color_adjustments: Sequence[ColorAdjustment] | None = None,
+    extras: GraphExtras | None = None,
 ) -> str:
+    extras = extras or GraphExtras()
     try:
         fit_mode = FitMode(fit_mode)
     except (TypeError, ValueError) as exc:
@@ -116,6 +385,7 @@ def _filter_graph(
             pip_border_width=pip_border_width,
             fit_mode=fit_mode,
             color_adjustments=effective_colors,
+            extras=extras,
         )
     if split_grid is not None:
         return _split_filter_graph(
@@ -140,6 +410,7 @@ def _filter_graph(
             gap=split_gap,
             positions=split_positions,
             color_adjustments=effective_colors,
+            extras=extras,
         )
 
     filters: list[str] = []
@@ -168,6 +439,7 @@ def _filter_graph(
             f"setpts=(PTS-STARTPTS)/{segment.speed:.12g},"
             f"{_color_filters(effective_colors[segment.source_index])}"
             f"{fit_filters},"
+            f"{_caption_filter(extras, segment.source_index)}"
             "setsar=1,fps=30,format=yuv420p"
             f"[{video_label}]"
         )
@@ -180,6 +452,9 @@ def _filter_graph(
                 "aresample=48000",
                 "aformat=sample_fmts=fltp:channel_layouts=stereo",
             ]
+            gain = _gain_filter(extras, segment.source_index)
+            if gain:
+                audio_filters.append(gain.rstrip(","))
             atempo_filters = _atempo_filters(segment.speed)
             if atempo_filters:
                 audio_filters.append(atempo_filters)
@@ -189,6 +464,9 @@ def _filter_graph(
                     f"atrim=duration={_timestamp(segment.output_duration)}",
                     "asetpts=PTS-STARTPTS",
                 ]
+            )
+            audio_filters.extend(
+                _boundary_fades(segment_index, segments, extras.audio_crossfade)
             )
             filters.append(
                 f"[{segment.source_index}:a:0]{','.join(audio_filters)}"
@@ -205,7 +483,11 @@ def _filter_graph(
         if include_audio:
             concat_inputs.append(f"[{audio_label}]")
 
-    if include_audio:
+    if extras.transition is not None and len(segments) > 1:
+        filters.extend(
+            _transition_chain(segments, extras.transition, include_audio)
+        )
+    elif include_audio:
         filters.append(
             f"{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a=1"
             "[joinedv][basea]"
@@ -217,7 +499,11 @@ def _filter_graph(
 
     video_label = "joinedv"
     if total_duration is None:
-        total_duration = sum(segment.output_duration for segment in segments)
+        total_duration = transitioned_duration(segments, extras.transition)
+    overlay_filters, video_label = _video_overlays(
+        video_label, extras, width, height
+    )
+    filters.extend(overlay_filters)
     if fade_in > 0:
         filters.append(
             f"[{video_label}]fade=t=in:st=0:d="
@@ -280,14 +566,7 @@ def _filter_graph(
             filters.append(
                 f"[{audio_track_index}:a:0]{','.join(track_filters)}[track]"
             )
-        if audio_mode is AudioMode.MIX:
-            filters.append(
-                "[basea][track]amix=inputs=2:duration=first:"
-                "dropout_transition=0[mixeda]"
-            )
-        else:
-            filters.append("[basea]anullsink")
-            filters.append("[track]anull[mixeda]")
+        filters.extend(_mix_filters(audio_mode, extras.ducking))
         audio_label = "mixeda"
     if include_audio:
         if audio_volume != 1:
@@ -308,7 +587,7 @@ def _filter_graph(
                 f"{_timestamp(min(fade_out, total_duration))}[afadeout]"
             )
             audio_label = "afadeout"
-        filters.append(f"[{audio_label}]anull[outa]")
+        filters.append(_final_audio(audio_label, extras))
     return ";\n".join(filters)
 
 
@@ -338,6 +617,7 @@ def _pip_filter_graph(
     pip_border_width: int | None,
     fit_mode: FitMode,
     color_adjustments: Sequence[ColorAdjustment],
+    extras: GraphExtras,
 ) -> str:
     if len(videos) != 2:
         raise MergeError(
@@ -376,12 +656,14 @@ def _pip_filter_graph(
     filters.append(
         f"[0:v:0]setpts=(PTS-STARTPTS)/{speeds[0]:.12g},"
         f"{_color_filters(color_adjustments[0])}{background_fit},"
+        f"{_caption_filter(extras, 0)}"
         "setsar=1,fps=30,format=yuv420p[background]"
     )
     filters.append(
         f"[1:v:0]setpts=(PTS-STARTPTS)/{speeds[1]:.12g},"
         f"{_color_filters(color_adjustments[1])}"
-        f"scale={overlay_width}:{overlay_height},setsar=1,fps=30,format=rgba,"
+        f"scale={overlay_width}:{overlay_height},"
+        f"{_caption_filter(extras, 1)}setsar=1,fps=30,format=rgba,"
         f"colorchannelmixer=aa={pip_opacity:.12g}[overlay]"
     )
     filters.append(
@@ -396,6 +678,10 @@ def _pip_filter_graph(
             f"t={effective_border_width}[bordered]"
         )
         video_label = "bordered"
+    overlay_filters, video_label = _video_overlays(
+        video_label, extras, width, height
+    )
+    filters.extend(overlay_filters)
     if fade_in > 0:
         filters.append(
             f"[{video_label}]fade=t=in:st=0:d="
@@ -418,6 +704,8 @@ def _pip_filter_graph(
                 "aformat=sample_fmts=fltp:channel_layouts=stereo",
                 "asetpts=PTS-STARTPTS",
             ]
+            if _gain_filter(extras, 0):
+                base_filters.append(_gain_filter(extras, 0).rstrip(","))
             tempo = _atempo_filters(speeds[0])
             if tempo:
                 base_filters.append(tempo)
@@ -476,13 +764,7 @@ def _pip_filter_graph(
                 filters.append(
                     f"[{audio_track_index}:a:0]{','.join(track_filters)}[track]"
                 )
-            if audio_mode is AudioMode.MIX:
-                filters.append(
-                    "[basea][track]amix=inputs=2:duration=first:"
-                    "dropout_transition=0[mixeda]"
-                )
-            else:
-                filters.extend(["[basea]anullsink", "[track]anull[mixeda]"])
+            filters.extend(_mix_filters(audio_mode, extras.ducking))
             audio_label = "mixeda"
         if audio_volume != 1:
             filters.append(
@@ -502,7 +784,7 @@ def _pip_filter_graph(
                 f"d={_timestamp(min(fade_out, total_duration))}[afadeout]"
             )
             audio_label = "afadeout"
-        filters.append(f"[{audio_label}]anull[outa]")
+        filters.append(_final_audio(audio_label, extras))
     return ";\n".join(filters)
 
 
@@ -529,6 +811,7 @@ def _split_filter_graph(
     gap: int,
     positions: Sequence[tuple[int, int]] | None,
     color_adjustments: Sequence[ColorAdjustment],
+    extras: GraphExtras,
 ) -> str:
     columns, rows = grid
     if len(videos) < 2:
@@ -590,7 +873,8 @@ def _split_filter_graph(
         filters.append(
             f"[{index}:v:0]setpts=(PTS-STARTPTS)/{speed:.12g},"
             f"{_color_filters(color_adjustments[index])}"
-            f"{fit_filters},setsar=1,fps=30,format=yuv420p[{label}]"
+            f"{fit_filters},{_caption_filter(extras, index)}"
+            f"setsar=1,fps=30,format=yuv420p[{label}]"
         )
 
     layout = "|".join(
@@ -603,6 +887,10 @@ def _split_filter_graph(
     )
     filters.append(f"[stacked]pad={width}:{height}:0:0:black[canvas]")
     video_label = "canvas"
+    overlay_filters, video_label = _video_overlays(
+        video_label, extras, width, height
+    )
+    filters.extend(overlay_filters)
     if fade_in > 0:
         filters.append(
             f"[{video_label}]fade=t=in:st=0:d="
@@ -629,6 +917,8 @@ def _split_filter_graph(
                 "aformat=sample_fmts=fltp:channel_layouts=stereo",
                 "asetpts=PTS-STARTPTS",
             ]
+            if _gain_filter(extras, index):
+                audio_filters.append(_gain_filter(extras, index).rstrip(","))
             atempo_filters = _atempo_filters(speed)
             if atempo_filters:
                 audio_filters.append(atempo_filters)
@@ -702,13 +992,7 @@ def _split_filter_graph(
                 filters.append(
                     f"[{audio_track_index}:a:0]{','.join(track_filters)}[track]"
                 )
-            if audio_mode is AudioMode.MIX:
-                filters.append(
-                    "[basea][track]amix=inputs=2:duration=first:"
-                    "dropout_transition=0[mixeda]"
-                )
-            else:
-                filters.extend(["[basea]anullsink", "[track]anull[mixeda]"])
+            filters.extend(_mix_filters(audio_mode, extras.ducking))
             audio_label = "mixeda"
         if audio_volume != 1:
             filters.append(
@@ -728,6 +1012,6 @@ def _split_filter_graph(
                 f"d={_timestamp(min(fade_out, total_duration))}[afadeout]"
             )
             audio_label = "afadeout"
-        filters.append(f"[{audio_label}]anull[outa]")
+        filters.append(_final_audio(audio_label, extras))
 
     return ";\n".join(filters)

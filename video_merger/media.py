@@ -2,19 +2,23 @@ from __future__ import annotations
 
 import json
 import math
-import subprocess
+import subprocess  # noqa: F401  (kept importable here for tests that patch media.subprocess)
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+from video_merger.process import NO_WINDOW, MediaError, run_ffmpeg, run_ffprobe
 
-# Keeps ffmpeg/ffprobe from flashing a console window on Windows (0 elsewhere).
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-
-class MediaError(Exception):
-    """Raised when an input file cannot be used as a video."""
+__all__ = [
+    "NO_WINDOW",
+    "MediaError",
+    "VideoInfo",
+    "measure_loudness",
+    "probe_audio",
+    "probe_audio_duration",
+    "probe_video",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,12 +73,7 @@ def probe_video(path: Path, ffprobe: str = "ffprobe") -> VideoInfo:
         "json",
         str(path),
     ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, creationflags=NO_WINDOW
-        )
-    except OSError as exc:
-        raise MediaError(f"Could not run ffprobe: {exc}") from exc
+    result = run_ffprobe(command)
 
     if result.returncode:
         detail = result.stderr.strip() or "ffprobe returned an error."
@@ -166,12 +165,7 @@ def probe_audio(path: Path, ffprobe: str = "ffprobe") -> None:
         "json",
         str(path),
     ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, creationflags=NO_WINDOW
-        )
-    except OSError as exc:
-        raise MediaError(f"Could not run ffprobe: {exc}") from exc
+    result = run_ffprobe(command)
 
     if result.returncode:
         detail = result.stderr.strip() or "ffprobe returned an error."
@@ -197,11 +191,44 @@ def probe_audio_duration(path: Path, ffprobe: str = "ffprobe") -> float | None:
         ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path),
     ]
     try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, check=False, creationflags=NO_WINDOW
-        )
+        result = run_ffprobe(command)
         value = json.loads(result.stdout)["format"]["duration"]
         duration = float(value)
-    except (OSError, ValueError, KeyError, TypeError):
+    except (MediaError, ValueError, KeyError, TypeError):
         return None
     return duration if math.isfinite(duration) and duration > 0 else None
+
+
+_loudness_cache: dict[tuple[str, str, int, int], float | None] = {}
+
+
+def measure_loudness(path: Path, ffmpeg: str = "ffmpeg") -> float | None:
+    """Integrated loudness of a file's audio in LUFS (EBU R128).
+
+    ``None`` when the file has no audio or is silent (nothing to normalise).
+    Results are cached per file version, since a batch often reuses clips.
+    """
+    path = Path(path)
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise MediaError(f"Could not read '{path}': {exc}") from exc
+    key = (ffmpeg, str(path), stat.st_size, stat.st_mtime_ns)
+    if key in _loudness_cache:
+        return _loudness_cache[key]
+    command = [
+        ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-vn", "-i", str(path),
+        "-af", "loudnorm=I=-24:print_format=json", "-f", "null", "-",
+    ]
+    result = run_ffmpeg(command)
+    value: float | None = None
+    start, end = result.stderr.rfind("{"), result.stderr.rfind("}")
+    if result.returncode == 0 and 0 <= start < end:
+        try:
+            measured = float(json.loads(result.stderr[start : end + 1])["input_i"])
+        except (ValueError, KeyError, TypeError):
+            measured = float("-inf")
+        if math.isfinite(measured) and measured > -70:
+            value = measured
+    _loudness_cache[key] = value
+    return value
